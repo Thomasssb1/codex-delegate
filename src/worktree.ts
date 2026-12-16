@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { Repository } from "./repository.js";
+import { discoverRepository, type Repository } from "./repository.js";
 
 export type WorkerSnapshot = {
   baseline: string;
@@ -31,7 +31,7 @@ type UntrackedFile = {
 };
 
 function runGit(cwd: string, arguments_: string[], input?: Buffer): Buffer {
-  const result = spawnSync("git", arguments_, { cwd, input });
+  const result = spawnSync("git", arguments_, { cwd, input, maxBuffer: Infinity });
 
   if (result.error !== undefined) {
     throw new Error(`Could not run Git: ${result.error.message}`);
@@ -155,19 +155,50 @@ function copyUntrackedFile(repository: Repository, worktree: string, file: Untra
   chmodSync(destinationPath, sourceStat.mode);
 }
 
-export function collectWorktreeChanges(worktree: string, baseline: string): {
-  changedFiles: string[];
-  patch: Buffer;
-} {
+export function collectWorktreeChanges(worktree: string, baseline: string): string[] {
   runGit(worktree, ["add", "--all"]);
 
-  const changedFiles = runGit(worktree, ["diff", "--cached", "--name-only", "-z", baseline])
+  return runGit(worktree, ["diff", "--cached", "--no-renames", "--name-only", "-z", baseline, "--"])
     .toString("utf8")
     .split("\0")
     .filter((path) => path !== "");
-  const patch = runGit(worktree, ["diff", "--cached", "--binary", baseline]);
+}
 
-  return { changedFiles, patch };
+const binaryDiff = [
+  "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+];
+const lockReason = "codex-delegate run";
+
+function verifyWorktree(repository: Repository, worktree: string, baseline?: string): void {
+  const worker = discoverRepository(worktree);
+  if (
+    lstatSync(worktree).isSymbolicLink() ||
+    worker.root !== realpathSync(worktree) ||
+    worker.root === repository.root ||
+    worker.gitDir !== repository.gitDir ||
+    (baseline !== undefined && worker.head !== baseline)
+  ) {
+    throw new Error(`The worktree no longer matches this run: ${worktree}`);
+  }
+}
+
+export function applyWorktreeChanges(repository: Repository, snapshot: WorkerSnapshot, checkOnly: boolean): void {
+  const { worktree, baseline } = snapshot;
+  verifyWorktree(repository, worktree, baseline);
+  if (runGit(worktree, ["diff", "--name-only", "-z"]).length > 0) {
+    throw new Error("The worker has unstaged edits. Review and stage or restore them in the worker before applying.");
+  }
+
+  // Transfer only the reviewed index. Files created by validation stay in the worker.
+  const changes = runGit(worktree, [...binaryDiff, "--cached", baseline, "--"]);
+  if (changes.length === 0) {
+    return;
+  }
+
+  runGit(repository.root, ["apply", "--check", "--binary", "--whitespace=nowarn"], changes);
+  if (!checkOnly) {
+    runGit(repository.root, ["apply", "--binary", "--whitespace=nowarn"], changes);
+  }
 }
 
 export function createSeededWorktree(
@@ -179,7 +210,7 @@ export function createSeededWorktree(
     throw new Error(`The worktree path already exists: ${worktree}`);
   }
 
-  const trackedChanges = runGit(repository.root, ["diff", "--binary", repository.head]);
+  const trackedChanges = runGit(repository.root, [...binaryDiff, repository.head, "--"]);
   const untrackedFiles = limits.includeUntracked === true ? collectUntrackedFiles(repository, limits) : [];
   runGit(repository.root, [
     "worktree",
@@ -187,13 +218,13 @@ export function createSeededWorktree(
     "--detach",
     "--lock",
     "--reason",
-    "codex-delegate run",
+    lockReason,
     worktree,
     repository.head,
   ]);
 
   if (trackedChanges.length > 0) {
-    runGit(worktree, ["apply", "--binary"], trackedChanges);
+    runGit(worktree, ["apply", "--binary", "--whitespace=nowarn"], trackedChanges);
   }
 
   for (const file of untrackedFiles) {
@@ -230,41 +261,52 @@ export function createSeededWorktree(
   return { baseline, worktree };
 }
 
+export function removeWorktree(repository: Repository, worktree: string): void {
+  // Git requires two --force flags for a locked worktree. Keep it locked until removal.
+  runGit(repository.root, ["worktree", "remove", "--force", "--force", worktree]);
+}
+
 export function runWorktreePath(runId: string): string {
   return join(tmpdir(), `codex-delegate-${runId}`);
 }
 
-export function removeWorktree(repository: Repository, worktree: string): void {
-  runGit(repository.root, ["worktree", "remove", "--force", "--force", "--", worktree]);
-}
-
-export function cleanupRetainedWorktree(repository: Repository, worktree: string, runId: string): void {
-  const entry = lstatSync(worktree, { throwIfNoEntry: false });
-  if (entry === undefined) {
-    return;
-  }
-  if (!entry.isDirectory() || !isAbsolute(worktree) || basename(worktree) !== basename(runWorktreePath(runId))) {
-    throw new Error(`Unexpected worktree path for run ${runId}: ${worktree}`);
-  }
-
-  const worktreePath = realpathSync(worktree);
-  const registrations = runGit(repository.root, ["worktree", "list", "--porcelain", "-z"])
+export function cleanupWorktree(repository: Repository, worktree: string, runId: string, baseline?: string): void {
+  // Temporary directories can disappear while Git still holds a locked registration.
+  const path = join(realpathSync(dirname(worktree)), basename(worktree));
+  const registration = runGit(repository.root, ["worktree", "list", "--porcelain", "-z"])
     .toString("utf8")
-    .split("\0");
-  if (registrations.some((line) => line.startsWith("worktree ") && resolve(line.slice("worktree ".length)) === worktreePath)) {
-    removeWorktree(repository, worktreePath);
+    .split("\0\0")
+    .find((entry) => entry.startsWith(`worktree ${path}\0`));
+  const directory = lstatSync(worktree, { throwIfNoEntry: false });
+
+  if (registration === undefined) {
+    if (directory === undefined) {
+      return;
+    }
+    if (!directory.isDirectory() || !isAbsolute(worktree) || basename(path) !== basename(runWorktreePath(runId))) {
+      throw new Error(`Unexpected worktree path for run ${runId}: ${worktree}`);
+    }
+
+    // An interrupted Git removal can leave a directory with a stale .git file.
+    const gitDirectory = spawnSync("git", ["rev-parse", "--resolve-git-dir", join(path, ".git")], { cwd: repository.root });
+    if (gitDirectory.error !== undefined) {
+      throw new Error(`Could not run Git: ${gitDirectory.error.message}`);
+    }
+    if (gitDirectory.status !== 128) {
+      throw new Error(`Could not verify that no Git repository uses this worktree path: ${path}`);
+    }
+    rmSync(path, { force: true, recursive: true });
     return;
   }
 
-  // Git can drop the registration before it finishes deleting the directory.
-  // A stale .git file may remain, but a live Git directory means the path is in use.
-  const gitPath = join(worktreePath, ".git");
-  const gitDirectory = spawnSync("git", ["rev-parse", "--resolve-git-dir", gitPath], { cwd: repository.root });
-  if (gitDirectory.error !== undefined) {
-    throw new Error(`Could not run Git: ${gitDirectory.error.message}`);
+  const lock = registration.split("\0").find((field) => field === "locked" || field.startsWith("locked "));
+  // Older cleanup attempts unlocked before removing the worktree. Require its
+  // recorded baseline as proof of ownership when the lock is gone.
+  if (lock !== `locked ${lockReason}` && (lock !== undefined || directory === undefined || baseline === undefined)) {
+    throw new Error(`Refusing to remove a worktree without the codex-delegate lock: ${worktree}`);
   }
-  if (gitDirectory.status !== 128) {
-    throw new Error(`Could not verify that no Git repository uses this worktree path: ${worktreePath}`);
+  if (directory !== undefined) {
+    verifyWorktree(repository, worktree, baseline);
   }
-  rmSync(worktreePath, { force: true, recursive: true });
+  removeWorktree(repository, worktree);
 }

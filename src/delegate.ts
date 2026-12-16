@@ -4,8 +4,8 @@ import type { Repository } from "./repository.js";
 import { collectWorktreeChanges, createSeededWorktree, type SnapshotOptions } from "./worktree.js";
 
 export type DelegationResult = {
+  baseline: string;
   changedFiles: string[];
-  patch: Buffer;
   providerStderr: string;
   response: string;
 };
@@ -33,10 +33,11 @@ export async function delegate(request: DelegationRequest): Promise<DelegationRe
     signal: request.signal,
     workspaceRoot: snapshot.worktree,
   });
-  const changes = collectWorktreeChanges(snapshot.worktree, snapshot.baseline);
+  const changedFiles = collectWorktreeChanges(snapshot.worktree, snapshot.baseline);
 
   return {
-    ...changes,
+    baseline: snapshot.baseline,
+    changedFiles,
     providerStderr: providerResult.stderr,
     response: providerResult.response,
   };

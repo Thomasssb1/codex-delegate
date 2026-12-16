@@ -232,7 +232,7 @@ export function resolveRunConfiguration(
     muse: {
       approvalMode,
       binary: repoBinary ?? "muse",
-      model: overrides.model ?? profile.model ?? repository.muse?.model,
+      model: overrides.model ?? profile.model ?? repository.muse?.model ?? "muse-ember-1.1",
     },
     provider,
     snapshotLimits: {
