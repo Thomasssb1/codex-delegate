@@ -32,7 +32,7 @@ If you installed an older version, move the old `codex-delegate-test` and `codex
 
 ## Automatic testing and review
 
-Ask Codex to implement a function, feature or bug fix in a Git checkout. Codex can select `implement-and-test-code` even when you don't mention tests. After implementing the change, Codex asks Muse's `test-writer` for missing coverage, reviews the patch and runs checks locally.
+Ask Codex to implement a function, feature or bug fix in a Git checkout. Codex can select `implement-and-test-code` even when you don't mention tests. After implementing the change, Codex asks Muse's `test-writer` for missing coverage, reviews and runs the tests in Muse's worktree, then applies the accepted changes and verifies them in your checkout.
 
 For code review requests, `review-code` asks Muse's `reviewer` for findings and checks them against the code. Both skills use `codex-delegate` to run Muse in an isolated worktree.
 
@@ -66,9 +66,47 @@ Inspect `interaction.rawArgs` and choose one of the offered `interaction.choices
 codex-delegate respond RUN_ID --response '{"choiceId":"allow_once"}'
 ```
 
-Each `respond` call prints the next interaction event or a `final_result` event. Read `result.patch`, `result.response`, and `result.stderr` on the final event. Check its `status` and `result.error` before using the patch. `codex-delegate status RUN_ID` reads the current event, and `codex-delegate result RUN_ID` recovers a final result without contacting Muse again.
+Each `respond` call prints the next interaction event or a `final_result` event. Use `codex-delegate status RUN_ID` to read the current event or `codex-delegate result RUN_ID` to recover the final event without contacting Muse again.
 
-The CLI saves the patch and response under the repository's Git metadata before removing the worktree. It publishes the final event once cleanup has finished. If a failed run has `worktreeRetained: true`, inspect the worktree before removing it with `codex-delegate cleanup RUN_ID`.
+## Review and apply a run
+
+A completed run leaves a locked, detached Git worktree available for inspection. The final event gives you its path and a summary of the changes.
+
+```json
+{
+  "type": "final_result",
+  "status": "completed",
+  "runId": "...",
+  "worktree": "/path/to/worker",
+  "worktreeRetained": true,
+  "result": {
+    "baseline": "...",
+    "changedFiles": ["double.test.mjs"],
+    "response": "Added tests for double.",
+    "stderr": ""
+  }
+}
+```
+
+The baseline captures your checkout at the start of the run, including tracked edits. Muse's changes are staged only in the worker. Use the returned `worktree` and `result.baseline` to review the files and run the project's checks there. Ignored directories such as `node_modules` may need to be installed first.
+
+```sh
+git -C "$worktree" diff --cached "$baseline"
+(cd "$worktree" && npm test)
+```
+
+If you revise the worker's files, stage the intended edits there and review them again. Apply uses the worker's current index, skips new untracked files from validation and refuses unstaged changes to tracked files. From the original checkout, check the transfer and apply it when ready.
+
+```sh
+codex-delegate apply RUN_ID --check
+codex-delegate apply RUN_ID
+```
+
+`apply` checks for conflicts before writing. It leaves your index and branch untouched. Verify the changes locally, then run `codex-delegate cleanup RUN_ID` to discard the entire worker directory. You can also clean up a run without applying it, including a review with no edits. Cleanup keeps the result metadata and sets `worktreeRetained` to `false`.
+
+For a failed run, check `result.error` and `result.stderr`. If `worktreeRetained` is true, inspect the partial work before cleanup. Failed runs cannot be applied.
+
+## Worker inputs
 
 Untracked files are not sent to Muse by default. Pass `--include-untracked` for a specific run, or set `snapshot.includeUntracked: true` in `.codex-delegate.yml` when that is intentional.
 

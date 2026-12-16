@@ -176,7 +176,7 @@ export class RunStore {
     }
   }
 
-  finish(result: RunResult, cleanup: () => void): FinalRunEvent {
+  finish(result: RunResult): FinalRunEvent {
     const { runId, worktree } = this.readState();
     const final: FinalRunEvent = {
       type: "final_result",
@@ -187,31 +187,12 @@ export class RunStore {
       result,
     };
 
-    // Keep the patch recoverable before cleanup. Only publish a terminal event
-    // to run, respond, status and result once we know whether cleanup worked.
-    this.saveResult(final);
-    try {
-      cleanup();
-      final.worktreeRetained = false;
-    } catch (error) {
-      final.status = "failed";
-      final.worktreeRetained = existsSync(worktree);
-      final.result = {
-        ...result,
-        error: `Muse completed, but worktree cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-
     this.writeFinal(final);
     return final;
   }
 
-  private saveResult(final: FinalRunEvent): void {
-    writeJsonAtomically(join(this.directory, "result.json"), final);
-  }
-
   writeFinal(final: FinalRunEvent): void {
-    this.saveResult(final);
+    writeJsonAtomically(join(this.directory, "result.json"), final);
     const state = this.readState();
     this.writeState({ ...state, final, pending: undefined, status: final.status });
   }
