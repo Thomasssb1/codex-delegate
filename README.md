@@ -8,6 +8,8 @@ It includes agents for writing tests and reviewing changes.
 
 You need Node.js 20 or later and a working `muse` command.
 
+By default, the CLI runs `muse` from your `PATH`. To use a custom `muse.binary` from `.codex-delegate.yml`, verify the executable first and pass `--allow-repo-muse-binary` to `run` for that invocation. This executable starts before Muse can ask for approval.
+
 To use this checkout during development:
 
 ```sh

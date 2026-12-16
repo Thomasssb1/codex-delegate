@@ -39,6 +39,7 @@ export type RunConfiguration = {
 
 export type RunConfigurationOverrides = {
   allowAll?: boolean;
+  allowRepoMuseBinary?: boolean;
   approvalMode?: ApprovalMode;
   model?: string;
   provider?: string;
@@ -216,6 +217,8 @@ export function resolveRunConfiguration(
     throw new ConfigurationError(`Unsupported provider: ${provider}.`);
   }
 
+  // The executable starts before Muse can enforce its approval policy.
+  const repoBinary = overrides.allowRepoMuseBinary === true ? repository.muse?.binary : undefined;
   const approvalMode = overrides.approvalMode ?? profile.approvalMode ?? repository.muse?.approvalMode ?? "approveForMe";
   if (approvalMode === "fullAccess" && overrides.allowAll !== true) {
     throw new ConfigurationError("approvalMode=fullAccess requires --allow-all.");
@@ -228,7 +231,7 @@ export function resolveRunConfiguration(
     inactivityTimeoutMs: overrides.timeoutMs ?? repository.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS,
     muse: {
       approvalMode,
-      binary: repository.muse?.binary ?? "muse",
+      binary: repoBinary ?? "muse",
       model: overrides.model ?? profile.model ?? repository.muse?.model,
     },
     provider,

@@ -698,7 +698,7 @@ test("resolves repository configuration with CLI and profile precedence", (conte
       "  maxFiles: 7",
       "  maxBytes: 4096",
       "muse:",
-      "  binary: configured-muse",
+      "  binary: ./configured-muse",
       "  model: configured-model",
       "  approvalMode: denyUnmatched",
       "",
@@ -727,7 +727,7 @@ test("resolves repository configuration with CLI and profile precedence", (conte
     inactivityTimeoutMs: 45_000,
     muse: {
       approvalMode: "denyUnmatched",
-      binary: "configured-muse",
+      binary: "muse",
       model: "profile-model",
     },
     provider: "muse",
@@ -739,7 +739,11 @@ test("resolves repository configuration with CLI and profile precedence", (conte
   });
   assert.equal(overridden.inactivityTimeoutMs, 120_000);
   assert.equal(overridden.muse.approvalMode, "fullAccess");
+  assert.equal(overridden.muse.binary, "muse");
   assert.equal(overridden.muse.model, "cli-model");
+
+  const trusted = resolveRunConfiguration(repository, profile, { allowRepoMuseBinary: true });
+  assert.equal(trusted.muse.binary, "./configured-muse");
 });
 
 test("rejects invalid configuration and unguarded full access", (context) => {

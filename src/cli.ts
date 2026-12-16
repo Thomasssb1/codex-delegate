@@ -192,6 +192,7 @@ program
   .option("--timeout <duration>", "Abort after this much provider inactivity.", parseTimeout)
   .option("--approval-mode <mode>", "Select alwaysAsk, approveForMe, denyUnmatched, or fullAccess.", parseApprovalMode)
   .option("--allow-all", "Required with approval mode fullAccess.")
+  .option("--allow-repo-muse-binary", "Trust the repository's muse.binary setting for this run.")
   .option("--allow-nested", "Allow this run inside a delegated worker (overrides the nesting guard).")
   .option("--model <name>", "Ask the provider for a specific model.")
   .option("--include-untracked", "Copy non-ignored untracked files into the worker.")
@@ -224,6 +225,7 @@ program
       try {
         configuration = resolveRunConfiguration(repository.root, profile, {
           allowAll: options.allowAll,
+          allowRepoMuseBinary: options.allowRepoMuseBinary,
           approvalMode: options.approvalMode,
           model: options.model,
           provider: options.provider,
