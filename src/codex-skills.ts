@@ -1,8 +1,9 @@
-import { cpSync, existsSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const skillNames = ["codex-delegate", "codex-delegate-review", "codex-delegate-test"] as const;
+const bundledSkills = fileURLToPath(new URL("../skills/", import.meta.url));
 
 export type CodexSkillInstallation = {
   installed: readonly string[];
@@ -12,6 +13,10 @@ export type CodexSkillInstallation = {
 export function installCodexSkills(options: { codexHome?: string; force?: boolean } = {}): CodexSkillInstallation {
   const codexHome = options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
   const skillsDirectory = join(codexHome, "skills");
+  const skillNames = readdirSync(bundledSkills, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(bundledSkills, entry.name, "SKILL.md")))
+    .map((entry) => entry.name)
+    .sort();
   const existing = skillNames.filter((name) => existsSync(join(skillsDirectory, name)));
 
   if (existing.length > 0 && options.force !== true) {
@@ -21,7 +26,7 @@ export function installCodexSkills(options: { codexHome?: string; force?: boolea
   mkdirSync(skillsDirectory, { recursive: true });
 
   for (const name of skillNames) {
-    cpSync(new URL(`../skills/${name}/`, import.meta.url), join(skillsDirectory, name), {
+    cpSync(join(bundledSkills, name), join(skillsDirectory, name), {
       force: true,
       recursive: true,
     });

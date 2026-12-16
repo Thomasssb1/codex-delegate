@@ -214,24 +214,20 @@ test("installs the bundled Codex skills", (context) => {
   const installation = installCodexSkills({ codexHome });
 
   assert.deepEqual(installation, {
-    installed: ["codex-delegate", "codex-delegate-review", "codex-delegate-test"],
+    installed: ["codex-delegate", "implement-and-test-code", "review-code"],
     skillsDirectory: join(codexHome, "skills"),
   });
-  assert.match(
-    readFileSync(join(codexHome, "skills", "codex-delegate-test", "SKILL.md"), "utf8"),
-    /Use the `codex-delegate` skill to list agents/,
-  );
-  assert.match(
-    readFileSync(join(codexHome, "skills", "codex-delegate", "SKILL.md"), "utf8"),
-    /`command -v codex-delegate`/,
-  );
+  const bundledSkill = (name: string) => readFileSync(new URL(`../skills/${name}/SKILL.md`, import.meta.url), "utf8");
+  for (const name of installation.installed) {
+    assert.equal(readFileSync(join(installation.skillsDirectory, name, "SKILL.md"), "utf8"), bundledSkill(name));
+  }
   assert.throws(() => installCodexSkills({ codexHome }), /Codex skills already installed/);
 
   writeFileSync(join(codexHome, "skills", "codex-delegate", "SKILL.md"), "outdated instructions\n");
   installCodexSkills({ codexHome, force: true });
-  assert.match(
+  assert.equal(
     readFileSync(join(codexHome, "skills", "codex-delegate", "SKILL.md"), "utf8"),
-    /complete the task yourself/,
+    bundledSkill("codex-delegate"),
   );
 });
 
