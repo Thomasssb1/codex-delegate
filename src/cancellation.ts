@@ -32,7 +32,7 @@ export function createRunCancellation(
   let pauses = 0;
   const onActivity = () => {
     clearTimeout(timeout);
-    if (pauses > 0) {
+    if (controller.signal.aborted || pauses > 0) {
       return;
     }
 
@@ -45,6 +45,7 @@ export function createRunCancellation(
     dispose() {
       clearTimeout(timeout);
       signalEmitter.off("SIGINT", interrupt);
+      controller.abort();
     },
     onActivity,
     pause() {

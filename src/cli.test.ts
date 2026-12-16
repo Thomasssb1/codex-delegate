@@ -549,6 +549,37 @@ test("queues simultaneous requests and recovers each answer by run ID", async (c
   assert.equal(caller.event().status, "running");
 });
 
+for (const interaction of [approvalRequest(), userInputRequest()]) {
+  test(`worker exits when Muse disconnects with a pending ${interaction.kind} request`, (context) => {
+    const { repository, runId, store, worktree } = createRunStore(context);
+    context.after(() => rmSync(worktree, { force: true, recursive: true }));
+
+    // Only replace Muse. The real worker must publish the failure and exit without a reply.
+    const disconnect = join(store.directory, "disconnect.mjs");
+    writeFileSync(disconnect, `
+      import { MuseProvider } from "${new URL("./provider/muse.js", import.meta.url)}";
+      import { RunStore } from "${new URL("./run-store.js", import.meta.url)}";
+      const store = RunStore.open(${JSON.stringify(repository)}, "${runId}");
+      MuseProvider.prototype.run = async ({ requestInteraction }) => {
+        void requestInteraction(${JSON.stringify(interaction)}).catch(() => {});
+        await store.waitForNextEvent();
+        throw new Error("Muse disconnected during interaction");
+      };
+    `);
+
+    const worker = spawnSync(process.execPath, ["--import", disconnect, cliPath, "run-worker", runId], {
+      cwd: repository.root,
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    assert.ifError(worker.error);
+    assert.equal(worker.status, 4, worker.stderr);
+    const event = store.event();
+    assert.equal(event.status, "failed");
+    assert.equal(event.result.error, "Muse disconnected during interaction");
+  });
+}
+
 test("forwards each stage of a compound Muse command with its arguments and current choices", async (context) => {
   const incoming = new PassThrough({ encoding: "utf8" });
   const connection = new Connection({
