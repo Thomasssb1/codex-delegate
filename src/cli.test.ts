@@ -1431,7 +1431,7 @@ test("falls back to default run configuration without a repository config file",
     muse: {
       approvalMode: "approveForMe",
       binary: "muse",
-      model: undefined,
+      model: "muse-ember-1.1",
     },
     provider: "muse",
     snapshotLimits: {
