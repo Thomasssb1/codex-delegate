@@ -141,16 +141,17 @@ test("creates a prompt from loaded instructions", () => {
   assert.match(prompt, /Task:\nReview the current changes\./);
 });
 
-test("returns raw worker output in the JSON result", () => {
+test("returns baseline and changed files without a patch", () => {
   const result = createRunResult({
+    baseline: "abc123",
     changedFiles: ["src/cli.test.ts"],
-    patch: Buffer.from("diff --git a/src/cli.test.ts b/src/cli.test.ts\n"),
     providerStderr: "provider diagnostic\n",
     response: "Added a test.",
   });
 
   assert.deepEqual(result, {
-    patch: "diff --git a/src/cli.test.ts b/src/cli.test.ts\n",
+    baseline: "abc123",
+    changedFiles: ["src/cli.test.ts"],
     response: "Added a test.",
     stderr: "provider diagnostic\n",
   });
@@ -505,12 +506,14 @@ function userInputRequest() {
   };
 }
 
-function createRunStore(context: TestContext) {
-  const repositoryRoot = createRepository();
+function createRunStore(context: TestContext, repositoryRoot = createRepository()) {
   const repository = discoverRepository(repositoryRoot);
   const runId = randomUUID();
   const worktree = join(tmpdir(), `codex-delegate-worktree-${runId}`);
-  context.after(() => rmSync(repositoryRoot, { force: true, recursive: true }));
+  context.after(() => {
+    rmSync(worktree, { force: true, recursive: true });
+    rmSync(repositoryRoot, { force: true, recursive: true });
+  });
 
   const store = RunStore.create(runId, {
     configuration: resolveRunConfiguration(repositoryRoot, loadAgent(repositoryRoot, "test-writer")),
@@ -632,45 +635,198 @@ test("forwards each stage of a compound Muse command with its arguments and curr
   ]);
 });
 
-test("saves the patch before cleanup and announces completion only after cleanup", (context) => {
-  const { repository, runId, store, worktree } = createRunStore(context);
-  const result = { patch: "diff --git a/a b/a\n", response: "Done.", stderr: "diagnostic\n" };
-  const saved = () => JSON.parse(readFileSync(join(store.directory, "result.json"), "utf8"));
-  const observer = RunStore.open(repository, runId);
-  const final = store.finish(result, () => {
-    assert.deepEqual(saved().result, result);
-    assert.equal(observer.event().status, "running");
-    assert.equal(runCli(repository.root, "result", runId).status, 2);
+async function createCompletedRun(
+  context: TestContext,
+  edit = (worker: string) => writeFileSync(join(worker, "worker.txt"), "worker\n"),
+  repositoryRoot = createRepository(),
+) {
+  const run = createRunStore(context, repositoryRoot);
+  const result = await delegate({
+    prompt: "Write a test.",
+    provider: {
+      async run({ workspaceRoot }) {
+        edit(workspaceRoot);
+        return { response: "Done.", stderr: "" };
+      },
+    },
+    repository: run.repository,
+    signal: new AbortController().signal,
+    worktree: run.worktree,
   });
+  return { ...run, final: run.store.finish(createRunResult(result)) };
+}
 
-  assert.deepEqual(final, {
-    result,
-    runId,
-    status: "completed",
-    type: "final_result",
-    worktree,
-    worktreeRetained: false,
-  });
-  assert.deepEqual(observer.event(), final);
-  assert.deepEqual(saved(), final);
-  assert.deepEqual(JSON.parse(runCli(repository.root, "result", runId).stdout), final);
+function runWorkerTest(cwd: string, file: string) {
+  // Avoid inheriting the outer Node test runner's child process context.
+  execFileSync(process.execPath, ["--test", file], { cwd, env: { ...process.env, NODE_TEST_CONTEXT: undefined } });
+}
+
+test("leaves completed work inspectable and testable before apply", async (context) => {
+  const repositoryRoot = createRepository();
+  writeFileSync(join(repositoryRoot, "double.mjs"), "export const double = n => n * 2;\n");
+  runGit(repositoryRoot, ["add", "double.mjs"]);
+  const sourceState = captureRepositoryState(repositoryRoot);
+  const { final, store, worktree, runId } = await createCompletedRun(context, (worker) => {
+    writeFileSync(
+      join(worker, "double.test.mjs"),
+      'import assert from "node:assert/strict";\nimport { double } from "./double.mjs";\nassert.equal(double(3), 6);\n',
+    );
+  }, repositoryRoot);
+
+  assert.equal(final.worktreeRetained, true);
+  assert.deepEqual(final.result.changedFiles, ["double.test.mjs"]);
+  assert.equal("patch" in final.result, false);
+  assert.deepEqual(JSON.parse(readFileSync(join(store.directory, "result.json"), "utf8")), final);
+  assert.deepEqual(JSON.parse(runCli(repositoryRoot, "result", runId).stdout), final);
+  runWorkerTest(final.worktree, "double.test.mjs");
+
+  const check = runCli(repositoryRoot, "apply", runId, "--check");
+
+  assert.equal(check.status, 0, check.stderr);
+  assert.deepEqual(JSON.parse(check.stdout), { runId, status: "checked" });
+  assertRepositoryState(repositoryRoot, sourceState);
+  assert.equal(existsSync(worktree), true);
 });
 
-test("reports cleanup failure with the recoverable patch and allows a later cleanup", (context) => {
-  const { repository, runId, store, worktree } = createRunStore(context);
-  context.after(() => rmSync(worktree, { force: true, recursive: true }));
-  createSeededWorktree(repository, worktree);
-  const patch = "diff --git a/a b/a\n";
-  const final = store.finish({ patch, stderr: "" }, () => { throw new Error("busy"); });
-  assert.equal(final.status, "failed");
-  assert.equal(final.worktreeRetained, true);
-  assert.match(final.result.error ?? "", /cleanup failed: busy/);
-  assert.equal(final.result.patch, patch);
-  assert.deepEqual(JSON.parse(runCli(repository.root, "result", runId).stdout), final);
+test("applies only the worker delta without staging caller changes", async (context) => {
+  const repositoryRoot = createDirtyRepository();
+  const sourceState = captureRepositoryState(repositoryRoot);
+  const { runId, worktree } = await createCompletedRun(context, (worker) => {
+    writeFileSync(join(worker, "worker.txt"), "worker\n");
+    writeFileSync(join(worker, "binary.bin"), Buffer.from([0, 1, 255]));
+  }, repositoryRoot);
+  writeFileSync(join(worktree, "test-report.txt"), "generated during verification\n");
+
+  const applied = runCli(repositoryRoot, "apply", runId);
+
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.deepEqual(JSON.parse(applied.stdout), { runId, status: "applied" });
+  assert.equal(readFileSync(join(repositoryRoot, "worker.txt"), "utf8"), "worker\n");
+  assert.deepEqual(readFileSync(join(repositoryRoot, "binary.bin")), Buffer.from([0, 1, 255]));
+  assert.equal(existsSync(join(repositoryRoot, "test-report.txt")), false);
+  assert.equal(readFileSync(join(repositoryRoot, "untracked.txt"), "utf8"), "Caller change\n");
+  const after = captureRepositoryState(repositoryRoot);
+  assert.deepEqual(after.indexDiff, sourceState.indexDiff);
+  assert.deepEqual(after.worktreeDiff, sourceState.worktreeDiff);
+  assert.equal(after.head, sourceState.head);
+  assert.equal(existsSync(worktree), true);
+});
+
+test("requires review of unstaged worker edits before applying revised files", async (context) => {
+  const { repository, runId, worktree } = await createCompletedRun(context);
+  writeFileSync(join(worktree, "worker.txt"), "revised\n");
+  assert.notEqual(runCli(repository.root, "apply", runId).status, 0);
+  assert.equal(existsSync(join(repository.root, "worker.txt")), false);
+
+  runGit(worktree, ["add", "worker.txt"]);
+  assert.equal(runCli(repository.root, "apply", runId).status, 0);
+  assert.equal(readFileSync(join(repository.root, "worker.txt"), "utf8"), "revised\n");
+});
+
+test("removes the retained worktree on cleanup after completion", async (context) => {
+  const { repository, runId, worktree, final } = await createCompletedRun(context);
   const cleanup = runCli(repository.root, "cleanup", runId);
+
   assert.equal(cleanup.status, 0, cleanup.stderr);
   assert.equal(existsSync(worktree), false);
-  assert.deepEqual(store.event(), { ...final, worktreeRetained: false });
+  const cleaned = JSON.parse(cleanup.stdout) as FinalRunEvent;
+  assert.equal(cleaned.worktreeRetained, false);
+  assert.deepEqual(cleaned.result, final.result);
+  assert.equal(runCli(repository.root, "apply", runId).status, 2);
+  assert.equal(runCli(repository.root, "cleanup", runId).status, 0);
+  assert.deepEqual(JSON.parse(runCli(repository.root, "result", runId).stdout), cleaned);
+});
+
+test("cleans up Git's locked registration if the temporary directory disappears", async (context) => {
+  const { repository, runId, worktree } = await createCompletedRun(context);
+  const registrations = () => execFileSync("git", ["worktree", "list", "--porcelain"], {
+    cwd: repository.root,
+    encoding: "utf8",
+  });
+  rmSync(worktree, { recursive: true });
+  assert.ok(registrations().includes(runId));
+  assert.equal(runCli(repository.root, "apply", runId).status, 2);
+  assert.equal(runCli(repository.root, "cleanup", runId).status, 0);
+  assert.ok(!registrations().includes(runId));
+});
+
+test("refuses to apply or remove a replacement checkout at the worker path", async (context) => {
+  const { repository, runId, worktree, final, store } = await createCompletedRun(context);
+  removeWorktree(repository, worktree);
+  runGit(repository.root, ["worktree", "add", "--quiet", "--detach", worktree, "HEAD"]);
+  writeFileSync(join(worktree, "keep.txt"), "unrelated\n");
+
+  for (const action of ["apply", "cleanup"]) {
+    assert.notEqual(runCli(repository.root, action, runId).status, 0);
+  }
+  assert.equal(readFileSync(join(worktree, "keep.txt"), "utf8"), "unrelated\n");
+  assert.deepEqual(store.event(), final);
+});
+
+test("only allows cleanup after a failed run finishes", (context) => {
+  const { repository, runId, store, worktree } = createRunStore(context);
+  createSeededWorktree(repository, worktree);
+  writeFileSync(join(worktree, "partial.txt"), "partial\n");
+  assert.equal(runCli(repository.root, "cleanup", runId).status, 2);
+  assert.equal(existsSync(worktree), true);
+  const failed = {
+    result: { error: "The provider failed.", stderr: "diagnostic\n" },
+    runId,
+    status: "failed" as const,
+    type: "final_result" as const,
+    worktree,
+    worktreeRetained: true,
+  };
+  store.writeFinal(failed);
+  assert.equal(runCli(repository.root, "apply", runId).status, 2);
+
+  const cleanup = runCli(repository.root, "cleanup", runId);
+
+  assert.equal(cleanup.status, 0, cleanup.stderr);
+  assert.equal(existsSync(worktree), false);
+  const cleaned = JSON.parse(cleanup.stdout) as FinalRunEvent;
+  assert.equal(cleaned.worktreeRetained, false);
+  assert.equal(cleaned.result.error, "The provider failed.");
+  assert.deepEqual(JSON.parse(runCli(repository.root, "result", runId).stdout), cleaned);
+});
+
+test("rejects apply when caller changes conflict", async (context) => {
+  const { repository, runId, worktree } = await createCompletedRun(context, (worker) => {
+    writeFileSync(join(worker, "README.md"), "worker\n");
+    writeFileSync(join(worker, "another.txt"), "otherwise applicable\n");
+  });
+  const repositoryRoot = repository.root;
+  writeFileSync(join(repositoryRoot, "README.md"), "caller\n");
+  const sourceState = captureRepositoryState(repositoryRoot);
+
+  const check = runCli(repositoryRoot, "apply", runId, "--check");
+
+  assert.notEqual(check.status, 0);
+  assert.match(check.stderr, /README\.md/);
+
+  const applied = runCli(repositoryRoot, "apply", runId);
+
+  assert.notEqual(applied.status, 0);
+  assertRepositoryState(repositoryRoot, sourceState);
+  assert.equal(existsSync(worktree), true);
+});
+
+test("rejects handoff from another checkout", async (context) => {
+  const { repository, runId, worktree } = await createCompletedRun(context);
+  const sibling = join(tmpdir(), `codex-delegate-sibling-${randomUUID()}`);
+  context.after(() => rmSync(sibling, { recursive: true, force: true }));
+  runGit(repository.root, ["worktree", "add", "--quiet", "--detach", sibling, "HEAD"]);
+
+  const applied = runCli(sibling, "apply", runId);
+
+  assert.equal(applied.status, 2);
+  assert.match(applied.stderr, /Use the original checkout/);
+
+  const cleanup = runCli(sibling, "cleanup", runId);
+
+  assert.equal(cleanup.status, 2);
+  assert.match(cleanup.stderr, /Use the original checkout/);
+  assert.equal(existsSync(worktree), true);
 });
 
 test("rejects removed change rules", (context) => {
@@ -1007,11 +1163,10 @@ test("returns a JSON failure result by default when repository discovery fails",
 });
 
 test(
-  "returns a real Muse patch without changing the caller checkout",
+  "runs real Muse tests in the worker before applying them to the caller",
   { skip: process.env.MUSE_E2E !== "1" },
   (context) => {
     const repository = createRepository();
-    context.after(() => rmSync(repository, { force: true, recursive: true }));
     writeFileSync(join(repository, "double.mjs"), "export const double = n => n * 2;\n");
     runGit(repository, ["add", "double.mjs"]);
     const initialState = captureRepositoryState(repository);
@@ -1029,20 +1184,30 @@ test(
       "90s",
     );
 
-    assert.equal(result.status, 0, result.stderr || result.stdout);
     const output = JSON.parse(result.stdout) as FinalRunEvent;
+    const { runId } = output;
+    context.after(() => {
+      if (output.worktreeRetained && existsSync(output.worktree)) {
+        runCli(repository, "cleanup", runId);
+      }
+      rmSync(repository, { force: true, recursive: true });
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
     assert.equal(output.type, "final_result", result.stdout);
     assert.equal(output.status, "completed");
-    assert.equal(output.worktreeRetained, false);
-    assert.equal(existsSync(output.worktree), false);
+    assert.equal(output.worktreeRetained, true);
+    assert.equal(existsSync(output.worktree), true);
     assert.equal(output.result.error, undefined);
     assert.equal(typeof output.result.response, "string");
     assert.equal(typeof output.result.stderr, "string");
-    assert.ok(output.result.patch);
-    assert.match(output.result.patch, /^diff --git a\/double\.test\.mjs b\/double\.test\.mjs$/m);
-    execFileSync("git", ["apply", "--check", "--binary"], { cwd: repository, input: output.result.patch });
+    assert.deepEqual(output.result.changedFiles, ["double.test.mjs"]);
+    runWorkerTest(output.worktree, "double.test.mjs");
+    assert.equal(runCli(repository, "apply", runId, "--check").status, 0);
     assert.deepEqual(JSON.parse(runCli(repository, "result", output.runId).stdout), output);
     assertRepositoryState(repository, initialState);
+    assert.equal(runCli(repository, "apply", runId).status, 0);
+    runWorkerTest(repository, "double.test.mjs");
+    assert.equal(runCli(repository, "cleanup", runId).status, 0);
     assert.equal(
       execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repository, encoding: "utf8" })
         .split("\n")
@@ -1282,7 +1447,7 @@ test("does not run repository hooks for the baseline commit", (context) => {
   assert.equal(existsSync(postCommitMarker), false);
 });
 
-test("returns only worker changes from a dirty caller checkout", async (context) => {
+test("stages only the worker delta in the retained worktree", async (context) => {
   const repositoryRoot = createDirtyRepository();
   const worktree = join(tmpdir(), `codex-delegate-worktree-${randomUUID()}`);
   const repository = discoverRepository(repositoryRoot);
@@ -1313,12 +1478,21 @@ test("returns only worker changes from a dirty caller checkout", async (context)
   });
 
   assert.deepEqual(result.changedFiles, ["agent.test.ts"]);
-  assert.match(result.patch.toString("utf8"), /agent\.test\.ts/);
-  assert.doesNotMatch(result.patch.toString("utf8"), /Staged and unstaged change/);
-  assert.doesNotMatch(result.patch.toString("utf8"), /untracked\.txt/);
+  assert.equal("patch" in result, false);
+  assert.equal(
+    execFileSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8" }).trim(),
+    result.baseline,
+  );
+  const staged = execFileSync("git", ["diff", "--cached", "--binary", result.baseline, "--"], {
+    cwd: worktree,
+    encoding: "utf8",
+  });
+  assert.match(staged, /agent\.test\.ts/);
+  assert.doesNotMatch(staged, /Staged and unstaged change/);
+  assert.doesNotMatch(staged, /untracked\.txt/);
+  assert.equal(execFileSync("git", ["diff", "--name-only"], { cwd: worktree, encoding: "utf8" }), "");
   assert.equal(result.response, "Added a test.");
   assert.equal(result.providerStderr, "provider diagnostic\n");
-  assert.equal(existsSync(worktree), true);
   assert.equal(existsSync(join(repositoryRoot, "agent.test.ts")), false);
   assertRepositoryState(repositoryRoot, sourceState);
 });
@@ -1664,7 +1838,7 @@ test("includes Git exit status and stderr when worktree cleanup fails", (context
 
   assert.throws(
     () => removeWorktree(repository, missingWorktree),
-    new RegExp(`Git command failed \\(exit [0-9]+\\): git worktree unlock ${missingWorktree}\\n.+`),
+    new RegExp(`Git command failed \\(exit [0-9]+\\): git worktree remove --force --force ${missingWorktree}\\n.+`),
   );
 });
 
@@ -1714,7 +1888,14 @@ test("returns no worker changes when the provider leaves the checkout untouched"
   });
 
   assert.deepEqual(result.changedFiles, []);
-  assert.equal(result.patch.length, 0);
+  assert.equal("patch" in result, false);
+  assert.equal(
+    execFileSync("git", ["diff", "--cached", "--name-only", result.baseline, "--"], {
+      cwd: worktree,
+      encoding: "utf8",
+    }),
+    "",
+  );
   assert.equal(result.response, "No changes needed.");
   assert.equal(existsSync(worktree), true);
 });

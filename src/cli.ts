@@ -22,7 +22,7 @@ import { createFailedRunResult, createRunResult } from "./run-result.js";
 import { resolveTask, TaskSourceError } from "./task.js";
 import { createInteractionResponder, parseInteractionResponse } from "./interaction.js";
 import { RunStore, type FinalRunEvent, type RunEvent } from "./run-store.js";
-import { removeWorktree } from "./worktree.js";
+import { applyWorktreeChanges, cleanupWorktree } from "./worktree.js";
 
 type RunOptions = Omit<RunConfigurationOverrides, "timeoutMs"> & {
   allowNested?: boolean;
@@ -134,17 +134,32 @@ async function runWorker(repository: Repository, runId: string): Promise<void> {
       snapshotLimits: request.configuration.snapshotLimits,
       worktree: request.worktree,
     });
-    const final = store.finish(createRunResult(result), () => removeWorktree(repository, request.worktree));
-    if (final.status === "failed") {
-      process.exitCode = 4;
-    }
+    store.finish(createRunResult(result));
   } catch (error) {
-    // A failed run keeps its worktree so its patch can be recovered later.
     store.writeFinal(failedEvent(runId, error, request.worktree, existsSync(request.worktree)));
     process.exitCode = exitCodeFor(error);
   } finally {
     cancellation.dispose();
   }
+}
+
+function openFinishedRun(runId: string) {
+  const repository = discoverRunRepository();
+  const store = RunStore.open(repository, runId);
+  const event = store.event();
+  if (event.type !== "final_result") {
+    throw new CliError(`Run ${runId} has not finished.`, 2);
+  }
+
+  // Sibling checkouts share the same run store.
+  const request = store.readRequest();
+  if (repository.root !== request.repository.root) {
+    throw new CliError(`Use the original checkout at ${request.repository.root} for this run.`, 2);
+  }
+  if (event.worktree !== request.worktree || event.runId !== runId) {
+    throw new CliError(`Run ${runId} has inconsistent worktree metadata.`, 2);
+  }
+  return { repository, store, event };
 }
 
 const program = new Command();
@@ -305,17 +320,27 @@ program
   });
 
 program
-  .command("cleanup <run-id>")
-  .description("Remove a retained failed worktree after its result has been recovered.")
-  .action((runId: string) => {
-    const repository = discoverRunRepository();
-    const store = RunStore.open(repository, runId);
-    const event = store.event();
-    if (event.type !== "final_result" || event.status !== "failed") {
-      throw new CliError(`Run ${runId} does not have a failed worktree to clean up.`, 2);
+  .command("apply <run-id>")
+  .description("Apply reviewed worker changes to the original checkout without staging them.")
+  .option("--check", "Check whether the changes apply without writing them.")
+  .action((runId: string, options: { check?: boolean }) => {
+    const { repository, event } = openFinishedRun(runId);
+    const { baseline } = event.result;
+    if (event.status !== "completed" || !event.worktreeRetained || !baseline || !existsSync(event.worktree)) {
+      throw new CliError(`Run ${runId} has no completed worktree to apply.`, 2);
     }
-    if (event.worktreeRetained && existsSync(event.worktree)) {
-      removeWorktree(repository, event.worktree);
+    const checkOnly = options.check === true;
+    applyWorktreeChanges(repository, { worktree: event.worktree, baseline }, checkOnly);
+    process.stdout.write(`${JSON.stringify({ runId, status: checkOnly ? "checked" : "applied" })}\n`);
+  });
+
+program
+  .command("cleanup <run-id>")
+  .description("Discard a finished run's worktree and keep its result metadata.")
+  .action((runId: string) => {
+    const { repository, store, event } = openFinishedRun(runId);
+    if (event.worktreeRetained) {
+      cleanupWorktree(repository, event.worktree, event.result.baseline);
     }
     const cleaned = { ...event, worktreeRetained: false };
     store.writeFinal(cleaned);
