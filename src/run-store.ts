@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { RunConfiguration } from "./config.js";
+import type { FollowUp } from "./delegate.js";
 import type { InteractionRequest, InteractionResponse } from "./provider/provider.js";
 import type { Repository } from "./repository.js";
 import type { RunResult } from "./run-result.js";
@@ -37,14 +38,18 @@ export type RunEvent = FinalRunEvent | InteractionEvent | RunStatusEvent;
 
 type StoredRun = {
   final?: FinalRunEvent;
+  followUp?: FollowUp;
+  followUpCount?: number;
   pending?: InteractionEvent;
   runId: string;
   sequence: number;
+  sessionId?: string;
   status: RunEvent["status"];
   worktree: string;
 };
 
 type StoredRunRequest = {
+  blind?: boolean;
   configuration: RunConfiguration;
   prompt: string;
   repository: Repository;
@@ -176,7 +181,35 @@ export class RunStore {
     }
   }
 
-  finish(result: RunResult): FinalRunEvent {
+  startFollowUp(prompt: string): void {
+    const state = this.readState();
+    const baseline = state.final?.result.baseline;
+    if (state.final?.status !== "completed" || !state.final.worktreeRetained || !baseline || !state.sessionId) {
+      throw new Error(`Run ${this.runId} has no completed Muse session to resume.`);
+    }
+    const count = (state.followUpCount ?? 0) + 1;
+    if (count > 2) {
+      throw new Error("This run has reached the limit of two follow-ups. Decide using the available evidence.");
+    }
+
+    // Preserve the previous result and claim this turn exclusively, even across CLI processes.
+    writeFileSync(join(this.directory, `before-follow-up-${count}.json`), JSON.stringify(state.final), {
+      flag: "wx", mode: 0o600,
+    });
+    this.writeState({
+      ...state,
+      final: undefined,
+      followUp: { baseline, prompt, sessionId: state.sessionId },
+      followUpCount: count,
+      status: "running",
+    });
+  }
+
+  currentFollowUp(): FollowUp | undefined {
+    return this.readState().followUp;
+  }
+
+  finish(result: RunResult, sessionId?: string): FinalRunEvent {
     const { runId, worktree } = this.readState();
     const final: FinalRunEvent = {
       type: "final_result",
@@ -187,14 +220,14 @@ export class RunStore {
       result,
     };
 
-    this.writeFinal(final);
+    this.writeFinal(final, sessionId);
     return final;
   }
 
-  writeFinal(final: FinalRunEvent): void {
+  writeFinal(final: FinalRunEvent, sessionId?: string): void {
     writeJsonAtomically(join(this.directory, "result.json"), final);
     const state = this.readState();
-    this.writeState({ ...state, final, pending: undefined, status: final.status });
+    this.writeState({ ...state, final, followUp: undefined, pending: undefined, sessionId, status: final.status });
   }
 
   private writeState(state: StoredRun): void {

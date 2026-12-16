@@ -1,0 +1,3 @@
+interface:
+  display_name: "Write informed tests"
+  short_description: "Have Muse find gaps using the implementation and existing tests"

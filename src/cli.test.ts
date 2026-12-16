@@ -215,12 +215,17 @@ test("installs the bundled Codex skills", (context) => {
   const installation = installCodexSkills({ codexHome });
 
   assert.deepEqual(installation, {
-    installed: ["codex-delegate", "implement-and-test-code", "review-code"],
+    installed: ["codex-delegate", "implement-and-test-code", "review-code", "write-blind-tests", "write-informed-tests"],
     skillsDirectory: join(codexHome, "skills"),
   });
-  const bundledSkill = (name: string) => readFileSync(new URL(`../skills/${name}/SKILL.md`, import.meta.url), "utf8");
+  const bundledFile = (name: string, file: string) =>
+    readFileSync(new URL(`../skills/${name}/${file}`, import.meta.url), "utf8");
   for (const name of installation.installed) {
-    assert.equal(readFileSync(join(installation.skillsDirectory, name, "SKILL.md"), "utf8"), bundledSkill(name));
+    assert.equal(readFileSync(join(installation.skillsDirectory, name, "SKILL.md"), "utf8"), bundledFile(name, "SKILL.md"));
+    assert.equal(
+      readFileSync(join(installation.skillsDirectory, name, "agents", "openai.yaml"), "utf8"),
+      bundledFile(name, "agents/openai.yaml"),
+    );
   }
   assert.throws(() => installCodexSkills({ codexHome }), /Codex skills already installed/);
 
@@ -228,7 +233,7 @@ test("installs the bundled Codex skills", (context) => {
   installCodexSkills({ codexHome, force: true });
   assert.equal(
     readFileSync(join(codexHome, "skills", "codex-delegate", "SKILL.md"), "utf8"),
-    bundledSkill("codex-delegate"),
+    bundledFile("codex-delegate", "SKILL.md"),
   );
 });
 
@@ -236,7 +241,7 @@ test("loads the bundled test-writer agent", () => {
   const agent = loadAgent("/not-a-repository", "test-writer");
 
   assert.equal(agent.source, "bundled");
-  assert.equal(agent.description, "Add tests for an existing implementation.");
+  assert.equal(agent.description, "Write tests from a behavioral contract or an existing implementation.");
   assert.equal(agent.provider, "muse");
   assert.equal(agent.approvalMode, "approveForMe");
   assert.match(agent.instructions, /Write tests for the behaviour described in the task\./);
@@ -279,7 +284,7 @@ test("lists available agents through the CLI", (context) => {
         source: "bundled",
       },
       {
-        description: "Add tests for an existing implementation.",
+        description: "Write tests from a behavioral contract or an existing implementation.",
         name: "test-writer",
         source: "bundled",
       },
@@ -827,6 +832,60 @@ test("rejects handoff from another checkout", async (context) => {
   assert.equal(cleanup.status, 2);
   assert.match(cleanup.stderr, /Use the original checkout/);
   assert.equal(existsSync(worktree), true);
+});
+
+test("validate runs the command with current tracked edits and proposed tests together", async (context) => {
+  const repositoryRoot = createRepository();
+  writeFileSync(join(repositoryRoot, "double.mjs"), "export const double = n => n * 2;\n");
+  runGit(repositoryRoot, ["add", "double.mjs"]);
+  runGit(repositoryRoot, ["commit", "--quiet", "-m", "Add implementation"]);
+  const { runId, worktree } = await createCompletedRun(
+    context,
+    (worker) => {
+      writeFileSync(
+        join(worker, "double.test.mjs"),
+        'import assert from "node:assert/strict";\nimport { double } from "./double.mjs";\nassert.equal(double(3), 9);\n',
+      );
+    },
+    repositoryRoot,
+  );
+
+  writeFileSync(join(repositoryRoot, "double.mjs"), "export const double = n => n * 3;\n");
+  assert.match(readFileSync(join(worktree, "double.mjs"), "utf8"), /n \* 2/);
+  const callerState = captureRepositoryState(repositoryRoot);
+  const workerState = captureRepositoryState(worktree);
+  const registrations = () =>
+    execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repositoryRoot, encoding: "utf8" });
+  const beforeWorktrees = registrations();
+
+  const result = runCli(repositoryRoot, "validate", runId, "--", process.execPath, "double.test.mjs");
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { runId, status: "passed", exitCode: 0 });
+  assertRepositoryState(repositoryRoot, callerState);
+  assertRepositoryState(worktree, workerState);
+  assert.equal(existsSync(join(repositoryRoot, "double.test.mjs")), false);
+  assert.equal(registrations(), beforeWorktrees);
+});
+
+test("validate propagates a nonzero exit and cleans up without touching caller or worker", async (context) => {
+  const { repository, runId, worktree } = await createCompletedRun(context);
+  const repositoryRoot = repository.root;
+  const callerState = captureRepositoryState(repositoryRoot);
+  const workerState = captureRepositoryState(worktree);
+  const registrations = () =>
+    execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repositoryRoot, encoding: "utf8" });
+  const beforeWorktrees = registrations();
+
+  const result = runCli(repositoryRoot, "validate", runId, "--", process.execPath, "-e", "process.exit(3)");
+
+  assert.equal(result.status, 3, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { runId, status: "failed", exitCode: 3 });
+  assertRepositoryState(repositoryRoot, callerState);
+  assertRepositoryState(worktree, workerState);
+  assert.equal(existsSync(join(repositoryRoot, "worker.txt")), false);
+  assert.equal(existsSync(worktree), true);
+  assert.equal(registrations(), beforeWorktrees);
 });
 
 test("rejects removed change rules", (context) => {
@@ -1939,7 +1998,9 @@ test("installs Codex skills through the CLI and refuses without --force", (conte
 
   const first = runCli(repository, "install-skills");
   assert.equal(first.status, 0, first.stderr);
-  assert.match(first.stdout, /"installed":\["codex-delegate"/);
+  const installed = JSON.parse(first.stdout) as { installed: string[] };
+  assert.equal(installed.installed.includes("write-blind-tests"), true);
+  assert.equal(installed.installed.includes("write-informed-tests"), true);
 
   const second = runCli(repository, "install-skills");
   assert.equal(second.status, 2);
@@ -1971,6 +2032,112 @@ test("rejects invalid timeout and approval-mode flags through the run command", 
   const approvalResult = runCli(repository, "run", "Do the task.", "--approval-mode", "sometimes");
   assert.notEqual(approvalResult.status, 0);
   assert.match(approvalResult.stderr, /Unsupported approval mode/);
+});
+
+test("sends the bundled test-writer instructions to Muse when a project overrides the agent", (context) => {
+  const root = createRepository();
+  const repository = discoverRepository(root);
+  const provider = join(repository.gitDir, "capture-agent-prompt.mjs");
+  const override = "Use the project's test-writing instructions.";
+  mkdirSync(join(root, ".codex-agents"));
+  writeFileSync(join(root, ".codex-agents", "test-writer.md"), [
+    "---", "name: test-writer", "description: Project override.", "---", override, "",
+  ].join("\n"));
+  writeFileSync(provider, `
+    import { MuseProvider } from "${new URL("./provider/muse.js", import.meta.url)}";
+    MuseProvider.prototype.run = async ({ prompt }) => ({ response: prompt, stderr: "" });
+  `);
+  const result = spawnSync(process.execPath, [cliPath, "run", "Cover the retry", "test-writer", "--bundled-agent"], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...process.env, NODE_OPTIONS: `--import=${JSON.stringify(provider)}` },
+    timeout: 10_000,
+  });
+  const event = JSON.parse(result.stdout) as FinalRunEvent;
+  context.after(() => {
+    runCli(root, "cleanup", event.runId);
+    rmSync(root, { recursive: true, force: true });
+  });
+  assert.equal(result.status, 0, result.stderr || event.result.error);
+  assert.equal(event.result.response, createPrompt(loadAgent(undefined, "test-writer").instructions, "Cover the retry"));
+});
+
+test("a background blind run stays blind through validation and two rounds of feedback", (context) => {
+  const root = createRepository();
+  const repository = discoverRepository(root);
+  const provider = join(repository.gitDir, "contract-only.mjs");
+  const proposal = "double.test.mjs";
+  mkdirSync(join(root, ".codex-agents"));
+  writeFileSync(join(root, ".codex-agents", "test-writer.md"), "invalid project override");
+  writeFileSync(join(root, ".codex-delegate.yml"), "snapshot:\n  includeUntracked: true\n");
+  writeFileSync(join(root, "double.mjs"), "export const double = n => n * 3;\n");
+  writeFileSync(provider, `
+    import { MuseProvider } from "${new URL("./provider/muse.js", import.meta.url)}";
+    import { existsSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import assert from "node:assert/strict";
+    MuseProvider.prototype.run = async ({ prompt, resumeSessionId, workspaceRoot }) => {
+      const test = join(workspaceRoot, "${proposal}");
+      for (const file of ["README.md", "double.mjs", ".codex-agents"]) {
+        assert.equal(existsSync(join(workspaceRoot, file)), false);
+      }
+      if (resumeSessionId === undefined) {
+        assert.equal(existsSync(test), false);
+        writeFileSync(test, "import { double } from './double.mjs'; if (double(3) !== 6) process.exit(7);");
+      } else {
+        assert.equal(resumeSessionId, "original-session");
+        assert.equal(existsSync(test), true);
+        if (prompt.includes("replace the example")) {
+          writeFileSync(test, "import { double } from './double.mjs'; if (double(4) !== 8) process.exit(7);");
+        }
+      }
+      return { response: prompt, sessionId: "original-session", stderr: "" };
+    };
+  `);
+  const cli = (...args: string[]) => spawnSync(process.execPath, [cliPath, ...args], {
+    cwd: root,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_DIR: repository.gitDir,
+      GIT_WORK_TREE: repository.root,
+      NODE_OPTIONS: `--import=${JSON.stringify(provider)}`,
+    },
+    timeout: 10_000,
+  });
+
+  assert.equal(cli("run", "Double integers", "--blind", "--include-untracked").status, 2);
+  const started = cli("run", "Double integers", "--blind", "--background");
+  assert.equal(started.status, 0, started.stderr);
+  const id: string = JSON.parse(started.stdout).runId;
+  context.after(() => {
+    runCli(root, "cleanup", id);
+    rmSync(root, { recursive: true, force: true });
+  });
+  const first = JSON.parse(cli("wait", id).stdout) as FinalRunEvent;
+  assert.equal(first.status, "completed", first.result.error);
+  assert.deepEqual(first.result.changedFiles, [proposal]);
+  const validate = () => runCli(root, "validate", id, "--include-untracked", "--", process.execPath, proposal);
+  assert.equal(validate().status, 7);
+  writeFileSync(join(root, "double.mjs"), "export const double = n => n * 2;\n");
+  assert.equal(validate().status, 0);
+  const localOutput = join(first.worktree, "test-report.txt");
+  writeFileSync(localOutput, "local output");
+  assert.match(cli("follow-up", id, "reconsider").stderr, /untracked files/);
+  rmSync(localOutput);
+  for (const feedback of ["replace the example", "justify keeping this case"]) {
+    const next = JSON.parse(cli("follow-up", id, feedback).stdout) as FinalRunEvent;
+    assert.equal(next.status, "completed", next.result.error);
+    assert.equal(next.worktree, first.worktree);
+    assert.equal(next.result.baseline, first.result.baseline);
+    assert.ok(next.result.response?.includes(feedback));
+  }
+  assert.match(cli("follow-up", id, "one more").stderr, /limit of two follow-ups/);
+  assert.equal(existsSync(join(root, proposal)), false);
+  assert.equal(runCli(root, "apply", id).status, 0);
+  assert.match(readFileSync(join(root, proposal), "utf8"), /double\(4\)/);
+  assert.equal(runCli(root, "cleanup", id).status, 0);
+  assert.equal(existsSync(first.worktree), false);
 });
 
 test("marks worker environments so nested runs refuse by default", () => {
