@@ -17,7 +17,8 @@ export type SnapshotOptions = SnapshotLimits & {
   includeUntracked?: boolean;
 };
 
-export const DEFAULT_SNAPSHOT_LIMITS: SnapshotLimits = {
+export const DEFAULT_SNAPSHOT_LIMITS: SnapshotOptions = {
+  includeUntracked: false,
   maxBytes: 52_428_800,
   maxFiles: 10_000,
 };
@@ -36,7 +37,11 @@ function runGit(cwd: string, arguments_: string[], input?: Buffer): Buffer {
   }
 
   if (result.status !== 0) {
-    throw new Error(`Git command failed: git ${arguments_.join(" ")}`);
+    const stderr = result.stderr.toString("utf8").trim();
+    const exitCode = result.status ?? "unknown";
+    throw new Error(
+      `Git command failed (exit ${exitCode}): git ${arguments_.join(" ")}${stderr === "" ? "" : `\n${stderr}`}`,
+    );
   }
 
   return result.stdout;
@@ -149,11 +154,6 @@ function copyUntrackedFile(repository: Repository, worktree: string, file: Untra
   chmodSync(destinationPath, sourceStat.mode);
 }
 
-function removeFailedWorktree(repository: Repository, worktree: string): void {
-  spawnSync("git", ["worktree", "unlock", worktree], { cwd: repository.root });
-  spawnSync("git", ["worktree", "remove", "--force", worktree], { cwd: repository.root });
-}
-
 export function collectWorktreeChanges(worktree: string, baseline: string): {
   changedFiles: string[];
   patch: Buffer;
@@ -179,7 +179,7 @@ export function createSeededWorktree(
   }
 
   const trackedChanges = runGit(repository.root, ["diff", "--binary", repository.head]);
-  const untrackedFiles = limits.includeUntracked === false ? [] : collectUntrackedFiles(repository, limits);
+  const untrackedFiles = limits.includeUntracked === true ? collectUntrackedFiles(repository, limits) : [];
   runGit(repository.root, [
     "worktree",
     "add",
@@ -191,47 +191,42 @@ export function createSeededWorktree(
     repository.head,
   ]);
 
-  try {
-    if (trackedChanges.length > 0) {
-      runGit(worktree, ["apply", "--binary"], trackedChanges);
-    }
-
-    for (const file of untrackedFiles) {
-      copyUntrackedFile(repository, worktree, file);
-    }
-
-    runGit(worktree, ["add", "--all"]);
-    const hooksPath = mkdtempSync(join(worktree, ".codex-delegate-hooks-"));
-
-    try {
-      runGit(worktree, [
-        "-c",
-        "user.name=codex-delegate",
-        "-c",
-        "user.email=codex-delegate@localhost",
-        "-c",
-        "commit.gpgSign=false",
-        "-c",
-        `core.hooksPath=${hooksPath}`,
-        "commit",
-        "--allow-empty",
-        "--no-verify",
-        "-m",
-        "codex-delegate baseline",
-      ]);
-    } finally {
-      rmSync(hooksPath, { force: true, recursive: true });
-    }
-
-    const baseline = runGit(worktree, ["rev-parse", "--verify", "HEAD^{commit}"])
-      .toString("utf8")
-      .trim();
-
-    return { baseline, worktree };
-  } catch (error) {
-    removeFailedWorktree(repository, worktree);
-    throw error;
+  if (trackedChanges.length > 0) {
+    runGit(worktree, ["apply", "--binary"], trackedChanges);
   }
+
+  for (const file of untrackedFiles) {
+    copyUntrackedFile(repository, worktree, file);
+  }
+
+  runGit(worktree, ["add", "--all"]);
+  const hooksPath = mkdtempSync(join(worktree, ".codex-delegate-hooks-"));
+
+  try {
+    runGit(worktree, [
+      "-c",
+      "user.name=codex-delegate",
+      "-c",
+      "user.email=codex-delegate@localhost",
+      "-c",
+      "commit.gpgSign=false",
+      "-c",
+      `core.hooksPath=${hooksPath}`,
+      "commit",
+      "--allow-empty",
+      "--no-verify",
+      "-m",
+      "codex-delegate baseline",
+    ]);
+  } finally {
+    rmSync(hooksPath, { force: true, recursive: true });
+  }
+
+  const baseline = runGit(worktree, ["rev-parse", "--verify", "HEAD^{commit}"])
+    .toString("utf8")
+    .trim();
+
+  return { baseline, worktree };
 }
 
 export function removeWorktree(repository: Repository, worktree: string): void {

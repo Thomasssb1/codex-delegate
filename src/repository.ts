@@ -1,6 +1,8 @@
 import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 
 export type Repository = {
+  gitDir: string;
   head: string;
   root: string;
 };
@@ -39,7 +41,14 @@ export function discoverRepository(cwd: string): Repository {
     throw new Error("The Git repository must have a valid HEAD commit.");
   }
 
+  const gitDirResult = runGit(rootResult.stdout, ["rev-parse", "--git-common-dir"]);
+
+  if (gitDirResult.status !== 0 || gitDirResult.stdout === "") {
+    throw new Error("Could not find this repository's Git metadata directory.");
+  }
+
   return {
+    gitDir: resolve(rootResult.stdout, gitDirResult.stdout),
     head: headResult.stdout,
     root: rootResult.stdout,
   };

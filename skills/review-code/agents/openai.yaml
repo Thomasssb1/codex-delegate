@@ -1,0 +1,3 @@
+interface:
+  display_name: "Review code"
+  short_description: "Get an independent code review from Muse"

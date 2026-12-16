@@ -13,8 +13,10 @@ export type ApprovalRequest = {
     choiceId: string;
     decision: string;
     label: string;
+    scope?: string;
   }>;
   kind: "approval";
+  rawArgs?: string;
   requirementId: {
     approvalId: string;
     sourceIndex: number;

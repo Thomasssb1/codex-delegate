@@ -17,7 +17,7 @@
     "codex-delegate": "./dist/cli.js"
   },
   "dependencies": {
-    "@muse-code/sdk": "0.1.1",
+    "@muse-code/sdk": "1.4.4",
     "commander": "^13.1.0",
     "yaml": "2.7.1"
   },
@@ -25,7 +25,7 @@
     "build": "tsc --project tsconfig.json",
     "lint": "eslint .",
     "start": "npm run build && node dist/cli.js",
-    "test": "npm run build && node --test dist/cli.test.js"
+    "test": "npm run build && node --test dist/*.test.js"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -1,4 +1,11 @@
-import { readSessionDurability, Session, spawnMspConnection, type SpawnedMspConnection } from "@muse-code/sdk";
+import {
+  readSessionDurability,
+  Session,
+  spawnMspConnection,
+  type ApprovalHandler,
+  type ExitClassification,
+  type SpawnedMspConnection,
+} from "@muse-code/sdk";
 import { toMuseApprovalMode, type ApprovalMode } from "../approval-mode.js";
 import { rejectCancelledRun, RunCancelledError } from "../cancellation.js";
 import { nestedWorkerEnv } from "../nesting.js";
@@ -70,6 +77,23 @@ export function museAuthFailureMessage(stderr: string): string | undefined {
   return "Muse could not read its credentials in this environment. Run `muse login` or set META_API_KEY, then retry.";
 }
 
+export function failWhenMuseDisconnects(connectionClosed: Promise<unknown>, hostExited: () => void): Promise<never> {
+  return connectionClosed.then(() => {
+    hostExited();
+    throw new Error("Muse disconnected before the turn completed.");
+  });
+}
+
+export function failWhenMuseExits(
+  exit: Promise<ExitClassification>,
+  hostExited: (classification: ExitClassification) => void,
+): Promise<never> {
+  return exit.then((classification) => {
+    hostExited(classification);
+    throw new Error(`Muse exited before the turn completed (${classification.kind}).`);
+  });
+}
+
 function waitForConnection(connectionPromise: Promise<SpawnedMspConnection>, signal: AbortSignal): Promise<SpawnedMspConnection> {
   if (signal.aborted) {
     void connectionPromise.then((connection) => connection.close()).catch(() => undefined);
@@ -109,22 +133,12 @@ function sessionIdFrom(result: Record<string, unknown>): string {
   return (session as { sessionId: string }).sessionId;
 }
 
-function toApprovalRequest(value: {
-  approvalId: string;
-  availableChoices: readonly { acceptsFeedback?: boolean; choiceId: string; decision: string; label: string }[];
-  currentRequirementId: { approvalId: string; sourceIndex: number };
-  toolName: string;
-  turnId: string;
-}): ApprovalRequest {
+export function toApprovalRequest(value: Parameters<ApprovalHandler>[0]): ApprovalRequest {
   return {
     approvalId: value.approvalId,
-    choices: value.availableChoices.map((choice) => ({
-      ...(choice.acceptsFeedback === true ? { acceptsFeedback: true } : {}),
-      choiceId: choice.choiceId,
-      decision: choice.decision,
-      label: choice.label,
-    })),
+    choices: value.availableChoices,
     kind: "approval",
+    rawArgs: value.rawArgs,
     requirementId: value.currentRequirementId,
     toolName: value.toolName,
     turnId: value.turnId,
@@ -241,6 +255,16 @@ export class MuseProvider implements Provider {
         durability: readSessionDurability(client.initializeResult),
         sessionId,
       });
+      const transportFailure = failWhenMuseDisconnects(client.connection.closed, () => {
+        session.hostExited({ kind: "transportEof" });
+      });
+      const hostExitFailure = failWhenMuseExits(client.child.exit, (classification) => {
+        session.hostExited(classification);
+      });
+      // This promise is raced below. Attach a handler now so a close during
+      // shutdown cannot become an unhandled rejection after a completed turn.
+      void transportFailure.catch(() => undefined);
+      void hostExitFailure.catch(() => undefined);
       let interactionError: Error | undefined;
       let rejectInteraction: (error: Error) => void = () => undefined;
       const interactionFailure = new Promise<never>((_resolve, reject) => {
@@ -310,9 +334,6 @@ export class MuseProvider implements Provider {
             failInteraction(error instanceof Error ? error : new Error(String(error)));
           });
       });
-      void client.connection.closed.then(() => {
-        session.hostExited({ kind: "transportEof" });
-      });
       const started = await client.connection.command("session/start", {
         approvalMode: toMuseApprovalMode(this.options.approvalMode),
         modelId: this.options.model,
@@ -334,8 +355,8 @@ export class MuseProvider implements Provider {
         }
       };
 
-      await Promise.race([collectResponses(), interactionFailure]);
-      const outcome = await Promise.race([turn.completed, interactionFailure]);
+      await Promise.race([collectResponses(), interactionFailure, transportFailure, hostExitFailure]);
+      const outcome = await Promise.race([turn.completed, interactionFailure, transportFailure, hostExitFailure]);
       if (outcome.kind !== "completed" || outcome.params.terminal !== "completed") {
         throw new Error(museFailureMessage(outcome));
       }

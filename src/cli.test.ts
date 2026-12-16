@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { Connection, Session } from "@muse-code/sdk";
 import {
   chmodSync,
   existsSync,
@@ -17,7 +18,7 @@ import {
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { loadAcceptedProviders } from "./providers.js";
@@ -34,14 +35,22 @@ import {
   rejectCancelledRun,
   RunCancelledError,
 } from "./cancellation.js";
-import { createInteractionResponder } from "./interaction.js";
+import { createInteractionResponder, parseInteractionResponse } from "./interaction.js";
 import { toMuseApprovalMode } from "./approval-mode.js";
 import { parseInactivityTimeout, resolveRunConfiguration } from "./config.js";
 import { NESTING_ENV_VAR, isNestedRun, nestedRunRefusal, nestedWorkerEnv } from "./nesting.js";
 import { createFailedRunResult, createRunResult } from "./run-result.js";
-import { museAuthFailureMessage, museFailureMessage, MuseProvider } from "./provider/muse.js";
+import {
+  failWhenMuseDisconnects,
+  failWhenMuseExits,
+  museAuthFailureMessage,
+  museFailureMessage,
+  MuseProvider,
+  toApprovalRequest,
+} from "./provider/muse.js";
 import { resolveTask } from "./task.js";
 import { installCodexSkills } from "./codex-skills.js";
+import { RunStore, type FinalRunEvent } from "./run-store.js";
 
 const cliPath = fileURLToPath(new URL("./cli.js", import.meta.url));
 
@@ -172,6 +181,32 @@ test("preserves a Muse terminal failure's details", () => {
   );
 });
 
+test("turn failure reports a Muse transport that closes before completion", async () => {
+  let hostExited = false;
+
+  await assert.rejects(
+    failWhenMuseDisconnects(Promise.resolve(), () => {
+      hostExited = true;
+    }),
+    /Muse disconnected before the turn completed/,
+  );
+
+  assert.equal(hostExited, true);
+});
+
+test("turn failure reports a Muse process that exits before completion", async () => {
+  let observed: string | undefined;
+
+  await assert.rejects(
+    failWhenMuseExits(Promise.resolve({ kind: "cleanShutdown" }), (classification) => {
+      observed = classification.kind;
+    }),
+    /Muse exited before the turn completed \(cleanShutdown\)/,
+  );
+
+  assert.equal(observed, "cleanShutdown");
+});
+
 test("installs the bundled Codex skills", (context) => {
   const codexHome = mkdtempSync(join(tmpdir(), "codex-home-"));
   context.after(() => rmSync(codexHome, { force: true, recursive: true }));
@@ -179,24 +214,20 @@ test("installs the bundled Codex skills", (context) => {
   const installation = installCodexSkills({ codexHome });
 
   assert.deepEqual(installation, {
-    installed: ["codex-delegate", "codex-delegate-review", "codex-delegate-test"],
+    installed: ["codex-delegate", "implement-and-test-code", "review-code"],
     skillsDirectory: join(codexHome, "skills"),
   });
-  assert.match(
-    readFileSync(join(codexHome, "skills", "codex-delegate-test", "SKILL.md"), "utf8"),
-    /Use the `codex-delegate` skill to list agents/,
-  );
-  assert.match(
-    readFileSync(join(codexHome, "skills", "codex-delegate", "SKILL.md"), "utf8"),
-    /`command -v codex-delegate`/,
-  );
+  const bundledSkill = (name: string) => readFileSync(new URL(`../skills/${name}/SKILL.md`, import.meta.url), "utf8");
+  for (const name of installation.installed) {
+    assert.equal(readFileSync(join(installation.skillsDirectory, name, "SKILL.md"), "utf8"), bundledSkill(name));
+  }
   assert.throws(() => installCodexSkills({ codexHome }), /Codex skills already installed/);
 
   writeFileSync(join(codexHome, "skills", "codex-delegate", "SKILL.md"), "outdated instructions\n");
   installCodexSkills({ codexHome, force: true });
-  assert.match(
+  assert.equal(
     readFileSync(join(codexHome, "skills", "codex-delegate", "SKILL.md"), "utf8"),
-    /complete the task yourself/,
+    bundledSkill("codex-delegate"),
   );
 });
 
@@ -474,70 +505,172 @@ function userInputRequest() {
   };
 }
 
-function createTestResponder() {
-  const input = new PassThrough();
-  const output: string[] = [];
-  const responder = createInteractionResponder(input, { write: (chunk) => output.push(chunk) });
+function createRunStore(context: TestContext) {
+  const repositoryRoot = createRepository();
+  const repository = discoverRepository(repositoryRoot);
+  const runId = randomUUID();
+  const worktree = join(tmpdir(), `codex-delegate-worktree-${runId}`);
+  context.after(() => rmSync(repositoryRoot, { force: true, recursive: true }));
 
-  return { input, output, responder };
+  const store = RunStore.create(runId, {
+    configuration: resolveRunConfiguration(repositoryRoot, loadAgent(repositoryRoot, "test-writer")),
+    prompt: "Write a test.",
+    repository,
+    worktree,
+  });
+  return { repository, runId, store, worktree };
 }
 
-test("streams an approval request and accepts an offered choice", async () => {
-  const { input, output, responder } = createTestResponder();
-  const pending = responder.request(approvalRequest());
+test("queues simultaneous requests and recovers each answer by run ID", async (context) => {
+  const { repository, runId, store } = createRunStore(context);
+  const cancellation = createRunCancellation();
+  context.after(() => cancellation.dispose());
+  const request = createInteractionResponder(store, cancellation);
+  const caller = RunStore.open(repository, runId);
+  const approval = request(approvalRequest());
+  const question = request(userInputRequest());
 
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(JSON.parse(output[0]), { interaction: approvalRequest(), status: "interaction_required" });
-  input.write('{"choiceId":"deny","feedback":"Use the safe path."}\n');
+  const first = await caller.waitForNextEvent();
+  assert.equal(first.type, "interaction_required");
+  assert.deepEqual(first.interaction, approvalRequest());
+  caller.writeResponse(first.sequence, parseInteractionResponse('{"choiceId":"deny","feedback":"Try again."}', first.interaction));
+  assert.deepEqual(await approval, { choiceId: "deny", feedback: "Try again.", kind: "approval" });
 
-  await assert.doesNotReject(pending);
-  assert.deepEqual(await pending, { choiceId: "deny", feedback: "Use the safe path.", kind: "approval" });
-  responder.close();
+  const second = await caller.waitForNextEvent(first.sequence);
+  assert.equal(second.type, "interaction_required");
+  assert.deepEqual(second.interaction, userInputRequest());
+  assert.ok(second.sequence > first.sequence);
+  const answers = [
+    { questionId: "colour", selectedLabel: "Blue" },
+    { questionId: "features", selectedLabels: ["Fast", "Small"] },
+  ];
+  caller.writeResponse(second.sequence, parseInteractionResponse(JSON.stringify({ answers }), second.interaction));
+  assert.deepEqual(await question, { answers, kind: "userInput" });
+  assert.equal(caller.event().status, "running");
 });
 
-test("streams multiple user-input answers", async () => {
-  const { input, output, responder } = createTestResponder();
-  const pending = responder.request(userInputRequest());
+for (const interaction of [approvalRequest(), userInputRequest()]) {
+  test(`worker exits when Muse disconnects with a pending ${interaction.kind} request`, (context) => {
+    const { repository, runId, store, worktree } = createRunStore(context);
+    context.after(() => rmSync(worktree, { force: true, recursive: true }));
 
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(JSON.parse(output[0]), { interaction: userInputRequest(), status: "interaction_required" });
-  input.write('{"answers":[{"questionId":"colour","selectedLabel":"Blue"},{"questionId":"features","selectedLabels":["Fast","Small"]}]}\n');
+    // Only replace Muse. The real worker must publish the failure and exit without a reply.
+    const disconnect = join(store.directory, "disconnect.mjs");
+    writeFileSync(disconnect, `
+      import { MuseProvider } from "${new URL("./provider/muse.js", import.meta.url)}";
+      import { RunStore } from "${new URL("./run-store.js", import.meta.url)}";
+      const store = RunStore.open(${JSON.stringify(repository)}, "${runId}");
+      MuseProvider.prototype.run = async ({ requestInteraction }) => {
+        void requestInteraction(${JSON.stringify(interaction)}).catch(() => {});
+        await store.waitForNextEvent();
+        throw new Error("Muse disconnected during interaction");
+      };
+    `);
 
-  assert.deepEqual(await pending, {
-    answers: [
-      { questionId: "colour", selectedLabel: "Blue" },
-      { questionId: "features", selectedLabels: ["Fast", "Small"] },
-    ],
-    kind: "userInput",
+    const worker = spawnSync(process.execPath, ["--import", disconnect, cliPath, "run-worker", runId], {
+      cwd: repository.root,
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    assert.ifError(worker.error);
+    assert.equal(worker.status, 4, worker.stderr);
+    const event = store.event();
+    assert.equal(event.status, "failed");
+    assert.equal(event.result.error, "Muse disconnected during interaction");
   });
-  responder.close();
+}
+
+test("forwards each stage of a compound Muse command with its arguments and current choices", async (context) => {
+  const incoming = new PassThrough({ encoding: "utf8" });
+  const connection = new Connection({
+    incoming,
+    async write(chunk) {
+      const { id, params } = JSON.parse(chunk);
+      incoming.write(JSON.stringify({ jsonrpc: "2.0", id, result: { ...params, terminal: false } }) + "\n");
+    },
+  });
+  context.after(() => { incoming.end(); });
+  const session = new Session({ sessionId: "session", connection, durability: { kind: "durable" } });
+  const requests: ReturnType<typeof toApprovalRequest>[] = [];
+  session.onApproval((approval) => {
+    const request = toApprovalRequest(approval);
+    requests.push(request);
+    return { choiceId: request.choices[0].choiceId };
+  });
+
+  const position = { id: "event", sequence: 1 };
+  const command = "ls | head";
+  const common = {
+    approvalId: "approval",
+    sessionId: "session",
+    sourceRange: { first: position, last: position, stream: { id: "session", kind: "session" } },
+    subject: { kind: "shell", command },
+  };
+  const first = { approvalId: common.approvalId, sourceIndex: 0 };
+  const second = { ...first, sourceIndex: 1 };
+  const choice = { choiceId: "allow_once", decision: "approved", label: "Allow once", scope: "once" };
+  const rawArgs = JSON.stringify({ command });
+  await session.apply({
+    method: "approval/requested",
+    params: {
+      ...common, currentRequirementId: first, availableChoices: [choice], rawArgs, toolName: "bash",
+      itemId: "item", turnId: "turn", taskId: "task", toolCallId: "call", viewCursor: "1",
+      judgeEscalated: false, protectedWrite: false,
+    },
+  }).io;
+  const nextChoice = { ...choice, choiceId: "reject", decision: "denied", label: "Reject" };
+  await session.apply({
+    method: "approval/updated",
+    params: {
+      ...common, currentRequirementId: second, availableChoices: [nextChoice], viewCursor: "2",
+      change: { kind: "stageResolved", requirementId: first },
+    },
+  }).io;
+  assert.deepEqual(requests.map(({ requirementId, rawArgs, choices }) => ({ requirementId, rawArgs, choices })), [
+    { requirementId: first, rawArgs, choices: [choice] },
+    { requirementId: second, rawArgs, choices: [nextChoice] },
+  ]);
 });
 
-test("serializes back-to-back Muse requests", async () => {
-  const { input, output, responder } = createTestResponder();
-  const approval = responder.request(approvalRequest());
-  const inputRequest = responder.request(userInputRequest());
+test("saves the patch before cleanup and announces completion only after cleanup", (context) => {
+  const { repository, runId, store, worktree } = createRunStore(context);
+  const result = { patch: "diff --git a/a b/a\n", response: "Done.", stderr: "diagnostic\n" };
+  const saved = () => JSON.parse(readFileSync(join(store.directory, "result.json"), "utf8"));
+  const observer = RunStore.open(repository, runId);
+  const final = store.finish(result, () => {
+    assert.deepEqual(saved().result, result);
+    assert.equal(observer.event().status, "running");
+    assert.equal(runCli(repository.root, "result", runId).status, 2);
+  });
 
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(output.length, 1);
-  input.write('{"choiceId":"allow"}\n');
-  await approval;
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(output.length, 2);
-  input.write('{"answers":[]}\n');
-
-  assert.deepEqual(await inputRequest, { answers: [], kind: "userInput" });
-  responder.close();
+  assert.deepEqual(final, {
+    result,
+    runId,
+    status: "completed",
+    type: "final_result",
+    worktree,
+    worktreeRetained: false,
+  });
+  assert.deepEqual(observer.event(), final);
+  assert.deepEqual(saved(), final);
+  assert.deepEqual(JSON.parse(runCli(repository.root, "result", runId).stdout), final);
 });
 
-test("fails an interaction when Codex closes stdin", async () => {
-  const { input, responder } = createTestResponder();
-  const pending = responder.request(approvalRequest());
-
-  input.end();
-
-  await assert.rejects(pending, /closed stdin while Muse was waiting/);
-  responder.close();
+test("reports cleanup failure with the recoverable patch and allows a later cleanup", (context) => {
+  const { repository, runId, store, worktree } = createRunStore(context);
+  context.after(() => rmSync(worktree, { force: true, recursive: true }));
+  createSeededWorktree(repository, worktree);
+  const patch = "diff --git a/a b/a\n";
+  const final = store.finish({ patch, stderr: "" }, () => { throw new Error("busy"); });
+  assert.equal(final.status, "failed");
+  assert.equal(final.worktreeRetained, true);
+  assert.match(final.result.error ?? "", /cleanup failed: busy/);
+  assert.equal(final.result.patch, patch);
+  assert.deepEqual(JSON.parse(runCli(repository.root, "result", runId).stdout), final);
+  const cleanup = runCli(repository.root, "cleanup", runId);
+  assert.equal(cleanup.status, 0, cleanup.stderr);
+  assert.equal(existsSync(worktree), false);
+  assert.deepEqual(store.event(), { ...final, worktreeRetained: false });
 });
 
 test("rejects removed change rules", (context) => {
@@ -565,7 +698,7 @@ test("resolves repository configuration with CLI and profile precedence", (conte
       "  maxFiles: 7",
       "  maxBytes: 4096",
       "muse:",
-      "  binary: configured-muse",
+      "  binary: ./configured-muse",
       "  model: configured-model",
       "  approvalMode: denyUnmatched",
       "",
@@ -594,7 +727,7 @@ test("resolves repository configuration with CLI and profile precedence", (conte
     inactivityTimeoutMs: 45_000,
     muse: {
       approvalMode: "denyUnmatched",
-      binary: "configured-muse",
+      binary: "muse",
       model: "profile-model",
     },
     provider: "muse",
@@ -606,7 +739,11 @@ test("resolves repository configuration with CLI and profile precedence", (conte
   });
   assert.equal(overridden.inactivityTimeoutMs, 120_000);
   assert.equal(overridden.muse.approvalMode, "fullAccess");
+  assert.equal(overridden.muse.binary, "muse");
   assert.equal(overridden.muse.model, "cli-model");
+
+  const trusted = resolveRunConfiguration(repository, profile, { allowRepoMuseBinary: true });
+  assert.equal(trusted.muse.binary, "./configured-muse");
 });
 
 test("rejects invalid configuration and unguarded full access", (context) => {
@@ -723,9 +860,10 @@ test("rejects providers other than Muse", (context) => {
 
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Unsupported provider: other\. Supported providers: muse\./);
-  const output = JSON.parse(result.stdout) as Record<string, unknown>;
-  assert.match(output.error as string, /Unsupported provider: other\. Supported providers: muse\./);
-  assert.equal(output.stderr, "");
+  const output = JSON.parse(result.stdout) as { result: Record<string, unknown>; type: string };
+  assert.equal(output.type, "final_result");
+  assert.match(output.result.error as string, /Unsupported provider: other\. Supported providers: muse\./);
+  assert.equal(output.result.stderr, "");
 });
 
 test("shows run help without a JSON error result", (context) => {
@@ -861,9 +999,10 @@ test("returns a JSON failure result by default when repository discovery fails",
   const result = runCli(repository, "run", "Write a test", "--provider", "muse");
 
   assert.equal(result.status, 5);
-  const output = JSON.parse(result.stdout) as Record<string, unknown>;
-  assert.equal(output.error, "The Git repository must have a valid HEAD commit.");
-  assert.equal(output.stderr, "");
+  const output = JSON.parse(result.stdout) as { result: Record<string, unknown>; type: string };
+  assert.equal(output.type, "final_result");
+  assert.equal(output.result.error, "The Git repository must have a valid HEAD commit.");
+  assert.equal(output.result.stderr, "");
   assert.match(result.stderr, /The Git repository must have a valid HEAD commit\./);
 });
 
@@ -873,27 +1012,37 @@ test(
   (context) => {
     const repository = createRepository();
     context.after(() => rmSync(repository, { force: true, recursive: true }));
-    const initialStatus = execFileSync("git", ["status", "--porcelain=v1"], { cwd: repository, encoding: "utf8" });
+    writeFileSync(join(repository, "double.mjs"), "export const double = n => n * 2;\n");
+    runGit(repository, ["add", "double.mjs"]);
+    const initialState = captureRepositoryState(repository);
 
     const result = runCli(
       repository,
       "run",
-      "Add a file named muse-e2e.test.ts containing exactly export {}; followed by a newline.",
-      "e2e",
+      "Use your file editor to create only double.test.mjs. Use node:test to check that the named export double from ./double.mjs returns 6 for 3. No shell commands or questions are needed.",
+      "test-writer",
       "--provider",
       "muse",
+      "--approval-mode",
+      "denyUnmatched",
+      "--timeout",
+      "90s",
     );
 
-    assert.equal(result.status, 0, result.stderr);
-    const output = JSON.parse(result.stdout) as Record<string, unknown>;
-    assert.equal(output.error, undefined);
-    assert.equal(typeof output.response, "string");
-    assert.equal(typeof output.stderr, "string");
-    assert.match(output.patch as string, /muse-e2e\.test\.ts/);
-    assert.equal(
-      execFileSync("git", ["status", "--porcelain=v1"], { cwd: repository, encoding: "utf8" }),
-      initialStatus,
-    );
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const output = JSON.parse(result.stdout) as FinalRunEvent;
+    assert.equal(output.type, "final_result", result.stdout);
+    assert.equal(output.status, "completed");
+    assert.equal(output.worktreeRetained, false);
+    assert.equal(existsSync(output.worktree), false);
+    assert.equal(output.result.error, undefined);
+    assert.equal(typeof output.result.response, "string");
+    assert.equal(typeof output.result.stderr, "string");
+    assert.ok(output.result.patch);
+    assert.match(output.result.patch, /^diff --git a\/double\.test\.mjs b\/double\.test\.mjs$/m);
+    execFileSync("git", ["apply", "--check", "--binary"], { cwd: repository, input: output.result.patch });
+    assert.deepEqual(JSON.parse(runCli(repository, "result", output.runId).stdout), output);
+    assertRepositoryState(repository, initialState);
     assert.equal(
       execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repository, encoding: "utf8" })
         .split("\n")
@@ -927,7 +1076,7 @@ test("seeds a worker with caller changes without changing the caller", (context)
   const snapshot = createSeededWorktree(repository, worktree);
 
   assert.equal(readFileSync(join(worktree, "README.md"), "utf8"), "Staged and unstaged change\n");
-  assert.equal(readFileSync(join(worktree, "untracked.txt"), "utf8"), "Caller change\n");
+  assert.equal(existsSync(join(worktree, "untracked.txt")), false);
   assert.notEqual(snapshot.baseline, repository.head);
   assertRepositoryState(repositoryRoot, sourceState);
 
@@ -957,7 +1106,7 @@ test("seeds staged and unstaged tracked changes into the worker", (context) => {
 
   const sourceState = captureRepositoryState(repositoryRoot);
 
-  createSeededWorktree(repository, worktree);
+  createSeededWorktree(repository, worktree, { includeUntracked: true, maxBytes: 52_428_800, maxFiles: 10_000 });
 
   assert.equal(readFileSync(join(worktree, "README.md"), "utf8"), "Staged and unstaged change\n");
   assert.equal(existsSync(join(worktree, "delete.txt")), false);
@@ -989,7 +1138,7 @@ test("copies non-ignored untracked files and safe symlinks into the worker", (co
   symlinkSync("nested/included.txt", join(repositoryRoot, "included-link"));
   const sourceState = captureRepositoryState(repositoryRoot);
 
-  createSeededWorktree(repository, worktree);
+  createSeededWorktree(repository, worktree, { includeUntracked: true, maxBytes: 52_428_800, maxFiles: 10_000 });
 
   assert.equal(readFileSync(join(worktree, "nested", "included.txt"), "utf8"), "Included\n");
   assert.equal(readlinkSync(join(worktree, "included-link")), "nested/included.txt");
@@ -1033,7 +1182,7 @@ test("copies an untracked symlink to a tracked file whose name starts with two d
   symlinkSync("..config", join(repositoryRoot, "config-link"));
   const sourceState = captureRepositoryState(repositoryRoot);
 
-  createSeededWorktree(repository, worktree);
+  createSeededWorktree(repository, worktree, { includeUntracked: true, maxBytes: 52_428_800, maxFiles: 10_000 });
 
   assert.equal(readlinkSync(join(worktree, "config-link")), "..config");
   assert.equal(readFileSync(join(worktree, "config-link"), "utf8"), "Configuration\n");
@@ -1062,13 +1211,13 @@ test("rejects untracked snapshots that exceed a file or byte limit", (context) =
   const sourceState = captureRepositoryState(repositoryRoot);
 
   assert.throws(
-    () => createSeededWorktree(repository, fileLimitWorktree, { maxBytes: 10, maxFiles: 1 }),
+    () => createSeededWorktree(repository, fileLimitWorktree, { includeUntracked: true, maxBytes: 10, maxFiles: 1 }),
     /Untracked snapshot has 2 files, exceeding the limit of 1\./,
   );
   assert.equal(existsSync(fileLimitWorktree), false);
 
   assert.throws(
-    () => createSeededWorktree(repository, byteLimitWorktree, { maxBytes: 7, maxFiles: 2 }),
+    () => createSeededWorktree(repository, byteLimitWorktree, { includeUntracked: true, maxBytes: 7, maxFiles: 2 }),
     /Untracked snapshot has 8 bytes, exceeding the limit of 7\./,
   );
   assert.equal(existsSync(byteLimitWorktree), false);
@@ -1093,7 +1242,10 @@ test("rejects an untracked symlink that escapes the repository", (context) => {
   symlinkSync(`../${basename(outsideFile)}`, join(repositoryRoot, "outside-link"));
   const sourceState = captureRepositoryState(repositoryRoot);
 
-  assert.throws(() => createSeededWorktree(repository, worktree), /Unsafe untracked symlink target/);
+  assert.throws(
+    () => createSeededWorktree(repository, worktree, { includeUntracked: true, maxBytes: 52_428_800, maxFiles: 10_000 }),
+    /Unsafe untracked symlink target/,
+  );
   assert.equal(existsSync(worktree), false);
   assertRepositoryState(repositoryRoot, sourceState);
 });
@@ -1134,7 +1286,12 @@ test("returns only worker changes from a dirty caller checkout", async (context)
   const repositoryRoot = createDirtyRepository();
   const worktree = join(tmpdir(), `codex-delegate-worktree-${randomUUID()}`);
   const repository = discoverRepository(repositoryRoot);
-  context.after(() => rmSync(repositoryRoot, { force: true, recursive: true }));
+  context.after(() => {
+    if (existsSync(worktree)) {
+      removeWorktree(repository, worktree);
+    }
+    rmSync(repositoryRoot, { force: true, recursive: true });
+  });
   const sourceState = captureRepositoryState(repositoryRoot);
   const provider: Provider = {
     async run({ workspaceRoot }) {
@@ -1161,13 +1318,13 @@ test("returns only worker changes from a dirty caller checkout", async (context)
   assert.doesNotMatch(result.patch.toString("utf8"), /untracked\.txt/);
   assert.equal(result.response, "Added a test.");
   assert.equal(result.providerStderr, "provider diagnostic\n");
-  assert.equal(existsSync(worktree), false);
+  assert.equal(existsSync(worktree), true);
   assert.equal(existsSync(join(repositoryRoot, "agent.test.ts")), false);
   assertRepositoryState(repositoryRoot, sourceState);
 });
 
 
-test("removes the worker after a provider is cancelled", async (context) => {
+test("retains the worker after a provider is cancelled", async (context) => {
   const repositoryRoot = createDirtyRepository();
   const worktree = join(tmpdir(), `codex-delegate-worktree-${randomUUID()}`);
   const repository = discoverRepository(repositoryRoot);
@@ -1197,11 +1354,11 @@ test("removes the worker after a provider is cancelled", async (context) => {
   controller.abort(new RunCancelledError("signal"));
 
   await assert.rejects(run, RunCancelledError);
-  assert.equal(existsSync(worktree), false);
+  assert.equal(existsSync(worktree), true);
   assertRepositoryState(repositoryRoot, sourceState);
 });
 
-test("removes the worker after a provider failure without changing the caller", async (context) => {
+test("retains the worker after a provider failure without changing the caller", async (context) => {
   const repositoryRoot = createDirtyRepository();
   const worktree = join(tmpdir(), `codex-delegate-worktree-${randomUUID()}`);
   const repository = discoverRepository(repositoryRoot);
@@ -1230,7 +1387,7 @@ test("removes the worker after a provider failure without changing the caller", 
     /The provider failed\./,
   );
 
-  assert.equal(existsSync(worktree), false);
+  assert.equal(existsSync(worktree), true);
   assertRepositoryState(repositoryRoot, sourceState);
 });
 
@@ -1278,7 +1435,7 @@ test("falls back to default run configuration without a repository config file",
     },
     provider: "muse",
     snapshotLimits: {
-      includeUntracked: undefined,
+      includeUntracked: false,
       maxBytes: DEFAULT_SNAPSHOT_LIMITS.maxBytes,
       maxFiles: DEFAULT_SNAPSHOT_LIMITS.maxFiles,
     },
@@ -1419,49 +1576,20 @@ test("reports distinct messages for inactivity and interruption cancellations", 
   assert.equal(new RunCancelledError("signal").message, "The run was interrupted.");
 });
 
-test("rejects malformed Codex approval replies", async () => {
-  const approval = {
-    approvalId: "approval",
-    choices: [{ choiceId: "allow", decision: "approved", label: "Allow" }],
-    kind: "approval" as const,
-    requirementId: { approvalId: "approval", sourceIndex: 1 },
-    toolName: "shell",
-    turnId: "turn",
-  };
-
+test("rejects malformed Codex approval replies", () => {
   for (const [line, pattern] of [
-    ["not-json\n", /Codex must reply with a JSON object/],
-    ['"just-a-string"\n', /Codex must reply with a JSON object/],
-    ['{"choiceId":"unknown"}\n', /Codex selected an approval choice Muse did not offer/],
-    ['{"choiceId":"allow","feedback":42}\n', /Codex approval feedback must be a string/],
+    ["not-json", /Codex must reply with a JSON object/],
+    ['"just-a-string"', /Codex must reply with a JSON object/],
+    ['{"choiceId":"unknown"}', /Codex selected an approval choice Muse did not offer/],
+    ['{"choiceId":"allow","feedback":42}', /Codex approval feedback must be a string/],
   ] as const) {
-    const input = new PassThrough();
-    const responder = createInteractionResponder(input, { write: () => undefined });
-    const pending = responder.request(approval);
-    await new Promise((resolve) => setImmediate(resolve));
-    input.write(line);
-    await assert.rejects(pending, pattern);
-    responder.close();
+    assert.throws(() => parseInteractionResponse(line, approvalRequest()), pattern);
   }
 });
 
-test("rejects Codex input replies without an answers array", async () => {
-  const request = {
-    kind: "userInput" as const,
-    questions: [],
-    toolName: "ask_user",
-    turnId: "turn",
-    userInputId: "input",
-  };
-
-  for (const line of ['{"answers":"nope"}\n', '{}\n']) {
-    const input = new PassThrough();
-    const responder = createInteractionResponder(input, { write: () => undefined });
-    const pending = responder.request(request);
-    await new Promise((resolve) => setImmediate(resolve));
-    input.write(line);
-    await assert.rejects(pending, /Codex input answers must be an array/);
-    responder.close();
+test("rejects Codex input replies without an answers array", () => {
+  for (const line of ['{"answers":"nope"}', '{}']) {
+    assert.throws(() => parseInteractionResponse(line, userInputRequest()), /Codex input answers must be an array/);
   }
 });
 
@@ -1520,10 +1648,23 @@ test("rejects untracked snapshots with negative limits or an existing worktree p
   assert.throws(
     () =>
       createSeededWorktree(repository, join(tmpdir(), `codex-delegate-worktree-${randomUUID()}`), {
+        includeUntracked: true,
         maxBytes: 10,
         maxFiles: -1,
       }),
     /Snapshot limit maxFiles must be a non-negative safe integer/,
+  );
+});
+
+test("includes Git exit status and stderr when worktree cleanup fails", (context) => {
+  const repositoryRoot = createRepository();
+  const repository = discoverRepository(repositoryRoot);
+  const missingWorktree = join(tmpdir(), `codex-delegate-missing-${randomUUID()}`);
+  context.after(() => rmSync(repositoryRoot, { force: true, recursive: true }));
+
+  assert.throws(
+    () => removeWorktree(repository, missingWorktree),
+    new RegExp(`Git command failed \\(exit [0-9]+\\): git worktree unlock ${missingWorktree}\\n.+`),
   );
 });
 
@@ -1540,7 +1681,10 @@ test("rejects absolute untracked symlink targets", (context) => {
   symlinkSync("/etc/passwd", join(repositoryRoot, "absolute-link"));
   const sourceState = captureRepositoryState(repositoryRoot);
 
-  assert.throws(() => createSeededWorktree(repository, worktree), /Unsafe untracked symlink target/);
+  assert.throws(
+    () => createSeededWorktree(repository, worktree, { includeUntracked: true, maxBytes: 52_428_800, maxFiles: 10_000 }),
+    /Unsafe untracked symlink target/,
+  );
   assert.equal(existsSync(worktree), false);
   assertRepositoryState(repositoryRoot, sourceState);
 });
@@ -1549,7 +1693,12 @@ test("returns no worker changes when the provider leaves the checkout untouched"
   const repositoryRoot = createRepository();
   const worktree = join(tmpdir(), `codex-delegate-worktree-${randomUUID()}`);
   const repository = discoverRepository(repositoryRoot);
-  context.after(() => rmSync(repositoryRoot, { force: true, recursive: true }));
+  context.after(() => {
+    if (existsSync(worktree)) {
+      removeWorktree(repository, worktree);
+    }
+    rmSync(repositoryRoot, { force: true, recursive: true });
+  });
   const provider: Provider = {
     async run() {
       return { response: "No changes needed.", stderr: "" };
@@ -1567,7 +1716,7 @@ test("returns no worker changes when the provider leaves the checkout untouched"
   assert.deepEqual(result.changedFiles, []);
   assert.equal(result.patch.length, 0);
   assert.equal(result.response, "No changes needed.");
-  assert.equal(existsSync(worktree), false);
+  assert.equal(existsSync(worktree), true);
 });
 
 test("refuses to seed a worker after cancellation without touching Git", async (context) => {
@@ -1627,7 +1776,7 @@ test("rejects unknown agents through the run command", (context) => {
 
   assert.equal(result.status, 2);
   assert.match(result.stderr, /Agent profile not found: missing-agent/);
-  assert.match(JSON.parse(result.stdout).error as string, /Agent profile not found: missing-agent/);
+  assert.match((JSON.parse(result.stdout).result as { error: string }).error, /Agent profile not found: missing-agent/);
 });
 
 test("rejects invalid timeout and approval-mode flags through the run command", (context) => {
@@ -1679,7 +1828,7 @@ test("refuses nested runs without --allow-nested", (context) => {
   assert.equal(result.status, 2);
   assert.match(result.stderr, /nested delegation is blocked/);
   assert.match(result.stderr, /--allow-nested/);
-  assert.match(JSON.parse(result.stdout).error as string, /nested delegation is blocked/);
+  assert.match((JSON.parse(result.stdout).result as { error: string }).error, /nested delegation is blocked/);
 });
 
 test("allows nested runs with --allow-nested", (context) => {
