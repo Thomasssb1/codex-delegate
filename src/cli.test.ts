@@ -11,6 +11,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -509,7 +510,7 @@ function createRunStore(context: TestContext) {
   const repositoryRoot = createRepository();
   const repository = discoverRepository(repositoryRoot);
   const runId = randomUUID();
-  const worktree = join(tmpdir(), `codex-delegate-worktree-${runId}`);
+  const worktree = join(tmpdir(), `codex-delegate-${runId}`);
   context.after(() => rmSync(repositoryRoot, { force: true, recursive: true }));
 
   const store = RunStore.create(runId, {
@@ -656,7 +657,7 @@ test("saves the patch before cleanup and announces completion only after cleanup
   assert.deepEqual(JSON.parse(runCli(repository.root, "result", runId).stdout), final);
 });
 
-test("reports cleanup failure with the recoverable patch and allows a later cleanup", (context) => {
+test("preserves the patch after a failed cleanup and retries an unlocked worktree", (context) => {
   const { repository, runId, store, worktree } = createRunStore(context);
   context.after(() => rmSync(worktree, { force: true, recursive: true }));
   createSeededWorktree(repository, worktree);
@@ -667,10 +668,62 @@ test("reports cleanup failure with the recoverable patch and allows a later clea
   assert.match(final.result.error ?? "", /cleanup failed: busy/);
   assert.equal(final.result.patch, patch);
   assert.deepEqual(JSON.parse(runCli(repository.root, "result", runId).stdout), final);
+  runGit(repository.root, ["worktree", "unlock", worktree]);
+
   const cleanup = runCli(repository.root, "cleanup", runId);
   assert.equal(cleanup.status, 0, cleanup.stderr);
   assert.equal(existsSync(worktree), false);
   assert.deepEqual(store.event(), { ...final, worktreeRetained: false });
+});
+
+test("cleanup removes a retained worktree after Git drops its registration", (context) => {
+  const { repository, runId, store, worktree } = createRunStore(context);
+  const aside = `${worktree}-aside`;
+  context.after(() => {
+    rmSync(worktree, { force: true, recursive: true });
+    rmSync(aside, { force: true, recursive: true });
+  });
+  createSeededWorktree(repository, worktree);
+  const final = store.finish({ patch: "diff --git a/a b/a\n", stderr: "" }, () => {
+    runGit(repository.root, ["worktree", "unlock", worktree]);
+    // Reproduce the state left by a removal that deleted only Git's registration.
+    renameSync(worktree, aside);
+    try {
+      runGit(repository.root, ["worktree", "prune", "--expire", "now"]);
+    } finally {
+      renameSync(aside, worktree);
+    }
+    throw new Error("incomplete removal");
+  });
+  assert.equal(final.worktreeRetained, true);
+  const registrations = execFileSync("git", ["worktree", "list", "--porcelain", "-z"], {
+    cwd: repository.root,
+    encoding: "utf8",
+  }).split("\0");
+  assert.ok(!registrations.includes(`worktree ${realpathSync(worktree)}`));
+
+  const cleanup = runCli(repository.root, "cleanup", runId);
+  const cleaned = { ...final, worktreeRetained: false };
+  assert.equal(cleanup.status, 0, cleanup.stderr);
+  assert.equal(existsSync(worktree), false);
+  assert.deepEqual(JSON.parse(cleanup.stdout), cleaned);
+  assert.deepEqual(store.event(), cleaned);
+});
+
+test("cleanup preserves a new Git repository at a failed worktree's old path", (context) => {
+  const { repository, runId, store, worktree } = createRunStore(context);
+  context.after(() => rmSync(worktree, { force: true, recursive: true }));
+  createSeededWorktree(repository, worktree);
+  const final = store.finish({ stderr: "" }, () => { throw new Error("busy"); });
+  removeWorktree(repository, worktree);
+  mkdirSync(worktree);
+  runGit(worktree, ["init", "--quiet"]);
+
+  const cleanup = runCli(repository.root, "cleanup", runId);
+  assert.equal(cleanup.status, 4);
+  assert.match(cleanup.stderr, /Git repository/);
+  assert.ok(existsSync(join(worktree, ".git")));
+  assert.deepEqual(store.event(), final);
 });
 
 test("rejects removed change rules", (context) => {
@@ -1664,7 +1717,7 @@ test("includes Git exit status and stderr when worktree cleanup fails", (context
 
   assert.throws(
     () => removeWorktree(repository, missingWorktree),
-    new RegExp(`Git command failed \\(exit [0-9]+\\): git worktree unlock ${missingWorktree}\\n.+`),
+    new RegExp(`Git command failed \\(exit [0-9]+\\): git worktree remove --force --force -- ${missingWorktree}\\n.+`),
   );
 });
 

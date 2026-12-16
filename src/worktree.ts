@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Repository } from "./repository.js";
 
 export type WorkerSnapshot = {
@@ -229,7 +230,41 @@ export function createSeededWorktree(
   return { baseline, worktree };
 }
 
+export function runWorktreePath(runId: string): string {
+  return join(tmpdir(), `codex-delegate-${runId}`);
+}
+
 export function removeWorktree(repository: Repository, worktree: string): void {
-  runGit(repository.root, ["worktree", "unlock", worktree]);
-  runGit(repository.root, ["worktree", "remove", "--force", worktree]);
+  runGit(repository.root, ["worktree", "remove", "--force", "--force", "--", worktree]);
+}
+
+export function cleanupRetainedWorktree(repository: Repository, worktree: string, runId: string): void {
+  const entry = lstatSync(worktree, { throwIfNoEntry: false });
+  if (entry === undefined) {
+    return;
+  }
+  if (!entry.isDirectory() || !isAbsolute(worktree) || basename(worktree) !== basename(runWorktreePath(runId))) {
+    throw new Error(`Unexpected worktree path for run ${runId}: ${worktree}`);
+  }
+
+  const worktreePath = realpathSync(worktree);
+  const registrations = runGit(repository.root, ["worktree", "list", "--porcelain", "-z"])
+    .toString("utf8")
+    .split("\0");
+  if (registrations.some((line) => line.startsWith("worktree ") && resolve(line.slice("worktree ".length)) === worktreePath)) {
+    removeWorktree(repository, worktreePath);
+    return;
+  }
+
+  // Git can drop the registration before it finishes deleting the directory.
+  // A stale .git file may remain, but a live Git directory means the path is in use.
+  const gitPath = join(worktreePath, ".git");
+  const gitDirectory = spawnSync("git", ["rev-parse", "--resolve-git-dir", gitPath], { cwd: repository.root });
+  if (gitDirectory.error !== undefined) {
+    throw new Error(`Could not run Git: ${gitDirectory.error.message}`);
+  }
+  if (gitDirectory.status !== 128) {
+    throw new Error(`Could not verify that no Git repository uses this worktree path: ${worktreePath}`);
+  }
+  rmSync(worktreePath, { force: true, recursive: true });
 }

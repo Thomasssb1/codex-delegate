@@ -4,8 +4,6 @@ import { Command, CommanderError, InvalidArgumentError } from "commander";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { approvalModes, type ApprovalMode } from "./approval-mode.js";
 import { listAgents, loadAgent } from "./agents/loader.js";
 import { createRunCancellation, RunCancelledError } from "./cancellation.js";
@@ -22,7 +20,7 @@ import { createFailedRunResult, createRunResult } from "./run-result.js";
 import { resolveTask, TaskSourceError } from "./task.js";
 import { createInteractionResponder, parseInteractionResponse } from "./interaction.js";
 import { RunStore, type FinalRunEvent, type RunEvent } from "./run-store.js";
-import { removeWorktree } from "./worktree.js";
+import { cleanupRetainedWorktree, removeWorktree, runWorktreePath } from "./worktree.js";
 
 type RunOptions = Omit<RunConfigurationOverrides, "timeoutMs"> & {
   allowNested?: boolean;
@@ -236,7 +234,7 @@ program
         throw new CliError(errorMessage(error), error instanceof ConfigurationError ? 2 : 1);
       }
 
-      worktree = join(tmpdir(), `codex-delegate-${runId}`);
+      worktree = runWorktreePath(runId);
       const store = RunStore.create(runId, {
         configuration,
         prompt: createPrompt(profile.instructions, task),
@@ -314,8 +312,8 @@ program
     if (event.type !== "final_result" || event.status !== "failed") {
       throw new CliError(`Run ${runId} does not have a failed worktree to clean up.`, 2);
     }
-    if (event.worktreeRetained && existsSync(event.worktree)) {
-      removeWorktree(repository, event.worktree);
+    if (event.worktreeRetained) {
+      cleanupRetainedWorktree(repository, event.worktree, runId);
     }
     const cleaned = { ...event, worktreeRetained: false };
     store.writeFinal(cleaned);
