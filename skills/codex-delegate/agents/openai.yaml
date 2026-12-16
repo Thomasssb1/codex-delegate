@@ -1,0 +1,3 @@
+interface:
+  display_name: "Delegate to Muse"
+  short_description: "Run a coding task in an isolated Muse worktree"
