@@ -11,6 +11,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -23,7 +24,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { loadAcceptedProviders } from "./providers.js";
 import { discoverRepository } from "./repository.js";
-import { DEFAULT_SNAPSHOT_LIMITS, createSeededWorktree, removeWorktree } from "./worktree.js";
+import { DEFAULT_SNAPSHOT_LIMITS, createSeededWorktree, removeWorktree, runWorktreePath } from "./worktree.js";
 import { delegate } from "./delegate.js";
 import type { Provider } from "./provider/provider.js";
 import { ProviderRunError } from "./provider/provider.js";
@@ -514,7 +515,7 @@ function userInputRequest() {
 function createRunStore(context: TestContext, repositoryRoot = createRepository()) {
   const repository = discoverRepository(repositoryRoot);
   const runId = randomUUID();
-  const worktree = join(tmpdir(), `codex-delegate-worktree-${runId}`);
+  const worktree = runWorktreePath(runId);
   context.after(() => {
     rmSync(worktree, { force: true, recursive: true });
     rmSync(repositoryRoot, { force: true, recursive: true });
@@ -765,6 +766,62 @@ test("refuses to apply or remove a replacement checkout at the worker path", asy
     assert.notEqual(runCli(repository.root, action, runId).status, 0);
   }
   assert.equal(readFileSync(join(worktree, "keep.txt"), "utf8"), "unrelated\n");
+  assert.deepEqual(store.event(), final);
+});
+
+test("cleans up an already unlocked retained worktree with the recorded baseline and preserves the final result", async (context) => {
+  const { repository, runId, worktree, final } = await createCompletedRun(context);
+  runGit(repository.root, ["worktree", "unlock", worktree]);
+
+  const cleanup = runCli(repository.root, "cleanup", runId);
+
+  assert.equal(cleanup.status, 0, cleanup.stderr);
+  assert.equal(existsSync(worktree), false);
+  const cleaned = JSON.parse(cleanup.stdout) as FinalRunEvent;
+  assert.equal(cleaned.worktreeRetained, false);
+  assert.deepEqual(cleaned.result, final.result);
+  assert.deepEqual(JSON.parse(runCli(repository.root, "result", runId).stdout), cleaned);
+});
+
+test("cleans up a retained worktree directory with a stale .git after Git drops its registration", async (context) => {
+  const { repository, runId, worktree, final } = await createCompletedRun(context);
+  const aside = `${worktree}-aside`;
+  context.after(() => rmSync(aside, { force: true, recursive: true }));
+  runGit(repository.root, ["worktree", "unlock", worktree]);
+  renameSync(worktree, aside);
+  try {
+    runGit(repository.root, ["worktree", "prune", "--expire", "now"]);
+  } finally {
+    renameSync(aside, worktree);
+  }
+  assert.equal(existsSync(join(worktree, ".git")), true);
+  assert.ok(!execFileSync("git", ["worktree", "list", "--porcelain"], {
+    cwd: repository.root,
+    encoding: "utf8",
+  }).includes(runId));
+
+  const cleanup = runCli(repository.root, "cleanup", runId);
+
+  assert.equal(cleanup.status, 0, cleanup.stderr);
+  assert.equal(existsSync(worktree), false);
+  const cleaned = JSON.parse(cleanup.stdout) as FinalRunEvent;
+  assert.equal(cleaned.worktreeRetained, false);
+  assert.deepEqual(cleaned.result, final.result);
+});
+
+test("refuses to remove a fresh standalone repository at the retained worktree path and keeps the saved event", async (context) => {
+  const { repository, runId, worktree, final, store } = await createCompletedRun(context);
+  removeWorktree(repository, worktree);
+  mkdirSync(worktree);
+  runGit(worktree, ["init", "--quiet"]);
+  writeFileSync(join(worktree, "keep.txt"), "unrelated\n");
+
+  const cleanup = runCli(repository.root, "cleanup", runId);
+
+  assert.equal(cleanup.status, 4);
+  assert.match(cleanup.stderr, /Git repository/);
+  assert.equal(readFileSync(join(worktree, "keep.txt"), "utf8"), "unrelated\n");
+  assert.ok(existsSync(join(worktree, ".git")));
   assert.deepEqual(store.event(), final);
 });
 

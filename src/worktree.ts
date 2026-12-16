@@ -3,6 +3,7 @@ import {
   chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
   readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { discoverRepository, type Repository } from "./repository.js";
 
@@ -305,7 +306,17 @@ export function removeWorktree(repository: Repository, worktree: string): void {
   runGit(repository.root, ["worktree", "remove", "--force", "--force", worktree]);
 }
 
-export function cleanupWorktree(repository: Repository, worktree: string, baseline?: string, blind = false): void {
+export function runWorktreePath(runId: string): string {
+  return join(tmpdir(), `codex-delegate-${runId}`);
+}
+
+export function cleanupWorktree(
+  repository: Repository,
+  worktree: string,
+  runId?: string,
+  baseline?: string,
+  blind = false,
+): void {
   if (blind) {
     if (existsSync(worktree)) {
       verifyWorktree(repository, worktree, baseline, true);
@@ -313,19 +324,46 @@ export function cleanupWorktree(repository: Repository, worktree: string, baseli
     }
     return;
   }
+
   // Temporary directories can disappear while Git still holds a locked registration.
   const path = join(realpathSync(dirname(worktree)), basename(worktree));
   const registration = runGit(repository.root, ["worktree", "list", "--porcelain", "-z"])
     .toString("utf8")
     .split("\0\0")
     .find((entry) => entry.startsWith(`worktree ${path}\0`));
-  if (!registration && !existsSync(worktree)) {
+  const directory = lstatSync(worktree, { throwIfNoEntry: false });
+
+  if (registration === undefined) {
+    if (directory === undefined) {
+      return;
+    }
+    // Disposable validation checkouts have no run ID to prove ownership without Git.
+    if (runId === undefined) {
+      throw new Error(`Refusing to remove an unregistered worktree: ${worktree}`);
+    }
+    if (!directory.isDirectory() || !isAbsolute(worktree) || basename(path) !== basename(runWorktreePath(runId))) {
+      throw new Error(`Unexpected worktree path for run ${runId}: ${worktree}`);
+    }
+
+    // An interrupted Git removal can leave a directory with a stale .git file.
+    const gitDirectory = spawnSync("git", ["rev-parse", "--resolve-git-dir", join(path, ".git")], { cwd: repository.root });
+    if (gitDirectory.error !== undefined) {
+      throw new Error(`Could not run Git: ${gitDirectory.error.message}`);
+    }
+    if (gitDirectory.status !== 128) {
+      throw new Error(`Could not verify that no Git repository uses this worktree path: ${path}`);
+    }
+    rmSync(path, { force: true, recursive: true });
     return;
   }
-  if (!registration?.split("\0").includes(`locked ${lockReason}`)) {
+
+  const lock = registration.split("\0").find((field) => field === "locked" || field.startsWith("locked "));
+  // Older cleanup attempts unlocked before removing the worktree. Require its
+  // recorded baseline as proof of ownership when the lock is gone.
+  if (lock !== `locked ${lockReason}` && (lock !== undefined || directory === undefined || baseline === undefined)) {
     throw new Error(`Refusing to remove a worktree without the codex-delegate lock: ${worktree}`);
   }
-  if (existsSync(worktree)) {
+  if (directory !== undefined) {
     verifyWorktree(repository, worktree, baseline);
   }
   removeWorktree(repository, worktree);
