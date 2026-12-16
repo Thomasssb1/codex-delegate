@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 import { Command, CommanderError, InvalidArgumentError } from "commander";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { approvalModes, type ApprovalMode } from "./approval-mode.js";
 import { listAgents, loadAgent } from "./agents/loader.js";
@@ -20,10 +21,14 @@ import { createFailedRunResult, createRunResult } from "./run-result.js";
 import { resolveTask, TaskSourceError } from "./task.js";
 import { createInteractionResponder, parseInteractionResponse } from "./interaction.js";
 import { RunStore, type FinalRunEvent, type RunEvent } from "./run-store.js";
-import { applyWorktreeChanges, cleanupWorktree, runWorktreePath } from "./worktree.js";
+import { applyWorktreeChanges, cleanupWorktree, runWorktreePath, verifyFollowUp } from "./worktree.js";
+import { validateRun } from "./validation.js";
 
 type RunOptions = Omit<RunConfigurationOverrides, "timeoutMs"> & {
   allowNested?: boolean;
+  background?: boolean;
+  blind?: boolean;
+  bundledAgent?: boolean;
   task?: string;
   timeout?: number;
 };
@@ -67,6 +72,12 @@ function parseTimeout(value: string): number {
 
 function discoverRunRepository(): Repository {
   try {
+    // A caller launched from a Git hook may otherwise redirect the worker's
+    // git init, index or object lookup into the caller's repository.
+    if (Object.keys(process.env).some((key) => key.startsWith("GIT_"))) {
+      const localKeys = execFileSync("git", ["rev-parse", "--local-env-vars"], { encoding: "utf8" });
+      for (const key of localKeys.trim().split("\n")) delete process.env[key];
+    }
     return discoverRepository(process.cwd());
   } catch (error) {
     throw new CliError(error instanceof Error ? error.message : String(error), 5);
@@ -105,6 +116,11 @@ function writeEvent(event: RunEvent): void {
   process.stdout.write(`${JSON.stringify(event)}\n`);
 }
 
+function writeProgress(event: RunEvent): void {
+  writeEvent(event);
+  if (event.status === "failed") process.exitCode = 4;
+}
+
 function failedEvent(runId: string, error: unknown, worktree: string, retained = false): FinalRunEvent {
   return {
     result: createFailedRunResult(errorMessage(error), error instanceof ProviderRunError ? error.stderr : undefined),
@@ -123,6 +139,8 @@ async function runWorker(repository: Repository, runId: string): Promise<void> {
 
   try {
     const result = await delegate({
+      blind: request.blind,
+      followUp: store.currentFollowUp(),
       onActivity: cancellation.onActivity,
       prompt: request.prompt,
       provider: new MuseProvider(request.configuration.muse),
@@ -132,7 +150,7 @@ async function runWorker(repository: Repository, runId: string): Promise<void> {
       snapshotLimits: request.configuration.snapshotLimits,
       worktree: request.worktree,
     });
-    store.finish(createRunResult(result));
+    store.finish(createRunResult(result), result.sessionId);
   } catch (error) {
     store.writeFinal(failedEvent(runId, error, request.worktree, existsSync(request.worktree)));
     process.exitCode = exitCodeFor(error);
@@ -157,7 +175,33 @@ function openFinishedRun(runId: string) {
   if (event.worktree !== request.worktree || event.runId !== runId) {
     throw new CliError(`Run ${runId} has inconsistent worktree metadata.`, 2);
   }
-  return { repository, store, event };
+  return { repository, store, event, request };
+}
+
+function openCompletedRun(runId: string) {
+  const run = openFinishedRun(runId);
+  const { event, request } = run;
+  const { baseline } = event.result;
+  if (event.status !== "completed" || !event.worktreeRetained || !baseline || !existsSync(event.worktree)) {
+    throw new CliError(`Run ${runId} has no completed worktree to apply.`, 2);
+  }
+  return { ...run, snapshot: { baseline, worktree: event.worktree, blind: request.blind } };
+}
+
+async function launchWorker(store: RunStore, background = false): Promise<void> {
+  const request = store.readRequest();
+  const worker = spawn(process.execPath, [process.argv[1], "run-worker", store.runId], {
+    cwd: request.repository.root,
+    detached: true,
+    stdio: "ignore",
+  });
+  try {
+    await once(worker, "spawn");
+  } catch (error) {
+    store.writeFinal(failedEvent(store.runId, error, request.worktree, existsSync(request.worktree)));
+  }
+  worker.unref();
+  writeProgress(background ? store.event() : await store.waitForNextEvent());
 }
 
 const program = new Command();
@@ -209,6 +253,9 @@ program
   .option("--allow-nested", "Allow this run inside a delegated worker (overrides the nesting guard).")
   .option("--model <name>", "Ask the provider for a specific model.")
   .option("--include-untracked", "Copy non-ignored untracked files into the worker.")
+  .option("--blind", "Give the bundled test writer only the supplied contract in an empty checkout.")
+  .option("--bundled-agent", "Use the bundled agent profile even if the project defines an override.")
+  .option("--background", "Return a run ID immediately. Use wait or status to collect the result.")
   .allowExcessArguments(false)
   .action(async (taskOrAgent: string | undefined, positionalAgent: string | undefined, options: RunOptions) => {
     const runId = randomUUID();
@@ -225,11 +272,15 @@ program
         taskPath: options.task,
       });
 
+      if (options.blind && (agent !== "test-writer" || options.includeUntracked)) {
+        throw new CliError("--blind requires test-writer and cannot include untracked files.", 2);
+      }
       const repository = discoverRunRepository();
       let profile;
 
       try {
-        profile = loadAgent(repository.root, agent);
+        const profileRoot = options.blind || options.bundledAgent ? undefined : repository.root;
+        profile = loadAgent(profileRoot, agent);
       } catch (error) {
         throw new CliError(errorMessage(error), 2);
       }
@@ -243,7 +294,7 @@ program
           model: options.model,
           provider: options.provider,
           timeoutMs: options.timeout,
-          includeUntracked: options.includeUntracked,
+          includeUntracked: options.blind ? false : options.includeUntracked,
         });
       } catch (error) {
         throw new CliError(errorMessage(error), error instanceof ConfigurationError ? 2 : 1);
@@ -251,32 +302,44 @@ program
 
       worktree = runWorktreePath(runId);
       const store = RunStore.create(runId, {
+        blind: options.blind,
         configuration,
-        prompt: createPrompt(profile.instructions, task),
+        prompt: createPrompt(profile.instructions, task, options.blind),
         repository,
         worktree,
       });
-      const executable = process.argv[1];
-      if (executable === undefined) {
-        throw new Error("Could not start the persistent run worker.");
-      }
-      const worker = spawn(process.execPath, [executable, "run-worker", runId], {
-        cwd: repository.root,
-        detached: true,
-        stdio: "ignore",
-      });
-      worker.unref();
-      const event = await store.waitForNextEvent();
-      writeEvent(event);
-      if (event.type === "final_result" && event.status === "failed") {
-        process.exitCode = 4;
-      }
+      await launchWorker(store, options.background);
     } catch (error) {
       const event = failedEvent(runId, error, worktree);
       process.stderr.write(`${event.result.error}\n`);
       writeEvent(event);
       process.exitCode = exitCodeFor(error);
     }
+  });
+
+program
+  .command("wait <run-id>")
+  .description("Wait for the next interaction or final result of a background run.")
+  .action(async (runId: string) => {
+    writeProgress(await RunStore.open(discoverRunRepository(), runId).waitForNextEvent());
+  });
+
+program
+  .command("follow-up <run-id> <feedback>")
+  .description("Resume a retained Muse session to reconsider tests, up to twice.")
+  .allowExcessArguments(false)
+  .action(async (runId: string, feedback: string) => {
+    if (isNestedRun()) throw new CliError(nestedRunRefusal(), 2);
+    if (!feedback.trim()) throw new CliError("Provide feedback about the disputed tests.", 2);
+    const { repository, store, snapshot } = openCompletedRun(runId);
+    verifyFollowUp(repository, snapshot);
+    store.startFollowUp(createPrompt(
+      "Reconsider the disputed tests against the original contract. If you agree, remove or revise only those tests. " +
+      "Otherwise leave them intact and explain which requirement they protect. Preserve unrelated work.",
+      feedback,
+      snapshot.blind,
+    ));
+    await launchWorker(store);
   });
 
 program
@@ -291,11 +354,7 @@ program
         throw new CliError(`Run ${runId} is not waiting for a response.`, 2);
       }
       store.writeResponse(event.sequence, parseInteractionResponse(options.response, event.interaction));
-      const next = await store.waitForNextEvent(event.sequence);
-      writeEvent(next);
-      if (next.type === "final_result" && next.status === "failed") {
-        process.exitCode = 4;
-      }
+      writeProgress(await store.waitForNextEvent(event.sequence));
     } catch (error) {
       throw new CliError(errorMessage(error), error instanceof CliError ? error.exitCode : 2);
     }
@@ -318,17 +377,29 @@ program
   });
 
 program
+  .command("validate <run-id> <command...>")
+  .description("Run a check on the proposed edits and current code in a disposable checkout.")
+  .option("--include-untracked", "Include non-ignored untracked inputs in the local validation checkout.")
+  .action((runId: string, command: string[], options: { includeUntracked?: boolean }) => {
+    const { repository, snapshot, request } = openCompletedRun(runId);
+    const limits = request.configuration.snapshotLimits;
+    const exitCode = validateRun(repository, snapshot, {
+      ...limits,
+      includeUntracked: options.includeUntracked ?? limits.includeUntracked,
+    }, command);
+    const status = exitCode === 0 ? "passed" : "failed";
+    process.stdout.write(`${JSON.stringify({ runId, status, exitCode })}\n`);
+    process.exitCode = exitCode;
+  });
+
+program
   .command("apply <run-id>")
   .description("Apply reviewed worker changes to the original checkout without staging them.")
   .option("--check", "Check whether the changes apply without writing them.")
   .action((runId: string, options: { check?: boolean }) => {
-    const { repository, event } = openFinishedRun(runId);
-    const { baseline } = event.result;
-    if (event.status !== "completed" || !event.worktreeRetained || !baseline || !existsSync(event.worktree)) {
-      throw new CliError(`Run ${runId} has no completed worktree to apply.`, 2);
-    }
+    const { repository, snapshot } = openCompletedRun(runId);
     const checkOnly = options.check === true;
-    applyWorktreeChanges(repository, { worktree: event.worktree, baseline }, checkOnly);
+    applyWorktreeChanges(repository, snapshot, checkOnly);
     process.stdout.write(`${JSON.stringify({ runId, status: checkOnly ? "checked" : "applied" })}\n`);
   });
 
@@ -336,9 +407,9 @@ program
   .command("cleanup <run-id>")
   .description("Discard a finished run's worktree and keep its result metadata.")
   .action((runId: string) => {
-    const { repository, store, event } = openFinishedRun(runId);
+    const { repository, store, event, request } = openFinishedRun(runId);
     if (event.worktreeRetained) {
-      cleanupWorktree(repository, event.worktree, runId, event.result.baseline);
+      cleanupWorktree(repository, event.worktree, runId, event.result.baseline, request.blind);
     }
     const cleaned = { ...event, worktreeRetained: false };
     store.writeFinal(cleaned);
@@ -357,7 +428,7 @@ program.parseAsync().catch((error: unknown) => {
     return;
   }
 
-  const runCommand = process.argv.slice(2).some((argument) => argument === "run" || argument === "respond");
+  const runCommand = process.argv[2] === "run" || process.argv[2] === "respond";
   if (runCommand) {
     const event = failedEvent(randomUUID(), error, "");
     process.stderr.write(`${event.result.error}\n`);

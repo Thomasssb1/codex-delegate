@@ -1,0 +1,3 @@
+interface:
+  display_name: "Write blind tests"
+  short_description: "Have Muse test a contract without seeing the implementation"

@@ -137,14 +137,13 @@ function readProfile(path: string | URL, expectedName: string, source: AgentProf
   };
 }
 
-export function loadAgent(repositoryRoot: string, name: string): AgentProfile {
+export function loadAgent(repositoryRoot: string | undefined, name: string): AgentProfile {
   if (!agentNamePattern.test(name)) {
     throw new Error(`Invalid agent name: ${name}`);
   }
 
-  const projectPath = join(repositoryRoot, ".codex-agents", `${name}.md`);
-
-  if (existsSync(projectPath)) {
+  const projectPath = repositoryRoot && join(repositoryRoot, ".codex-agents", `${name}.md`);
+  if (projectPath && existsSync(projectPath)) {
     return readProfile(projectPath, name, "project");
   }
 
@@ -204,9 +203,5 @@ export function listAgents(repositoryRoot?: string): AgentProfile[] {
     }
   }
 
-  return [...names]
-    .sort()
-    .map((name) => repositoryRoot === undefined
-      ? readProfile(new URL(`../../agents/${name}.md`, import.meta.url), name, "bundled")
-      : loadAgent(repositoryRoot, name));
+  return [...names].sort().map((name) => loadAgent(repositoryRoot, name));
 }

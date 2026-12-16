@@ -1,4 +1,5 @@
 export type ProviderRequest = {
+  resumeSessionId?: string;
   requestInteraction?(interaction: InteractionRequest): Promise<InteractionResponse>;
   onActivity?(): void;
   prompt: string;
@@ -67,6 +68,7 @@ export type InteractionResponse =
 
 export type ProviderResult = {
   response: string;
+  sessionId?: string;
   stderr: string;
 };
 

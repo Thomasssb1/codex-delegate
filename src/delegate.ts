@@ -1,16 +1,21 @@
 import { rejectCancelledRun } from "./cancellation.js";
 import type { InteractionRequest, InteractionResponse, Provider } from "./provider/provider.js";
 import type { Repository } from "./repository.js";
-import { collectWorktreeChanges, createSeededWorktree, type SnapshotOptions } from "./worktree.js";
+import { collectWorktreeChanges, createBlindWorktree, createSeededWorktree, type SnapshotOptions } from "./worktree.js";
 
 export type DelegationResult = {
   baseline: string;
   changedFiles: string[];
   providerStderr: string;
   response: string;
+  sessionId?: string;
 };
 
+export type FollowUp = { baseline: string; prompt: string; sessionId: string };
+
 export type DelegationRequest = {
+  blind?: boolean;
+  followUp?: FollowUp;
   onActivity?(): void;
   prompt: string;
   provider: Provider;
@@ -23,22 +28,26 @@ export type DelegationRequest = {
 
 export async function delegate(request: DelegationRequest): Promise<DelegationResult> {
   rejectCancelledRun(request.signal);
-  const snapshot = createSeededWorktree(request.repository, request.worktree, request.snapshotLimits);
+  const baseline = request.followUp?.baseline ?? (request.blind
+    ? createBlindWorktree(request.worktree)
+    : createSeededWorktree(request.repository, request.worktree, request.snapshotLimits)).baseline;
 
   request.onActivity?.();
   const providerResult = await request.provider.run({
     onActivity: request.onActivity,
-    prompt: request.prompt,
+    prompt: request.followUp?.prompt ?? request.prompt,
+    resumeSessionId: request.followUp?.sessionId,
     requestInteraction: request.requestInteraction,
     signal: request.signal,
-    workspaceRoot: snapshot.worktree,
+    workspaceRoot: request.worktree,
   });
-  const changedFiles = collectWorktreeChanges(snapshot.worktree, snapshot.baseline);
+  const changedFiles = collectWorktreeChanges(request.worktree, baseline);
 
   return {
-    baseline: snapshot.baseline,
+    baseline,
     changedFiles,
     providerStderr: providerResult.stderr,
     response: providerResult.response,
+    sessionId: providerResult.sessionId,
   };
 }

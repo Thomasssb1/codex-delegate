@@ -225,7 +225,7 @@ export class MuseProvider implements Provider {
       args: ["serve"],
       command: this.options.binary,
       cwd: request.workspaceRoot,
-      env: nestedWorkerEnv(),
+      env: nestedWorkerEnv({ ...process.env, PWD: request.workspaceRoot, OLDPWD: undefined, INIT_CWD: undefined }),
       onStderr: (chunk) => {
         stderr.push(chunk);
         request.onActivity?.();
@@ -249,7 +249,7 @@ export class MuseProvider implements Provider {
     let closeError: unknown;
 
     try {
-      const sessionId = client.connection.mintCommandId();
+      const sessionId = request.resumeSessionId ?? client.connection.mintCommandId();
       const session = new Session({
         connection: client.connection,
         durability: readSessionDurability(client.initializeResult),
@@ -334,12 +334,14 @@ export class MuseProvider implements Provider {
             failInteraction(error instanceof Error ? error : new Error(String(error)));
           });
       });
-      const started = await client.connection.command("session/start", {
-        approvalMode: toMuseApprovalMode(this.options.approvalMode),
-        modelId: this.options.model,
-        sessionId,
-        workspaceRoot: request.workspaceRoot,
-      });
+      const started = request.resumeSessionId
+        ? await client.connection.command("session/resume", { sessionId, excludeItems: true })
+        : await client.connection.command("session/start", {
+            approvalMode: toMuseApprovalMode(this.options.approvalMode),
+            modelId: this.options.model,
+            sessionId,
+            workspaceRoot: request.workspaceRoot,
+          });
       if (sessionIdFrom(started) !== sessionId) {
         throw new Error("Muse did not honour the requested session ID.");
       }
@@ -361,7 +363,7 @@ export class MuseProvider implements Provider {
         throw new Error(museFailureMessage(outcome));
       }
 
-      providerResult = { response: [...responses.values()].join("\n"), stderr: stderr.join("") };
+      providerResult = { response: [...responses.values()].join("\n"), sessionId, stderr: stderr.join("") };
     } finally {
       request.signal.removeEventListener("abort", abort);
       try {

@@ -1,11 +1,15 @@
 ---
 name: test-writer
-description: Add tests for an existing implementation.
+description: Write tests from a behavioral contract or an existing implementation.
 provider: muse
 approvalMode: approveForMe
 ---
 
 Write tests for the behaviour described in the task. Do not change production code.
+
+In blind mode the checkout is intentionally empty. Use only the contract and public interfaces supplied by Codex. Write new test files without looking for the implementation or trying to run it. In informed mode inspect existing code and tests for gaps, including tests from a prior blind pass.
+
+When Codex questions a test, assess its reasoning against the requirements. If you agree, revise or remove the disputed test and explain why. If you disagree, preserve it and cite the behavior it protects. Leave other tests intact.
 
 Do the work directly in this checkout. Do not spawn subagents and do not use any `codex-delegate` skills: nested delegation is blocked.
 

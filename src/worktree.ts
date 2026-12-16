@@ -1,11 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import {
+  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+  readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { discoverRepository, type Repository } from "./repository.js";
 
 export type WorkerSnapshot = {
   baseline: string;
+  blind?: boolean;
   worktree: string;
 };
 
@@ -169,25 +173,44 @@ const binaryDiff = [
 ];
 const lockReason = "codex-delegate run";
 
-function verifyWorktree(repository: Repository, worktree: string, baseline?: string): void {
+function verifyWorktree(repository: Repository, worktree: string, baseline?: string, blind = false): void {
   const worker = discoverRepository(worktree);
   if (
     lstatSync(worktree).isSymbolicLink() ||
     worker.root !== realpathSync(worktree) ||
     worker.root === repository.root ||
-    worker.gitDir !== repository.gitDir ||
+    worker.gitDir !== (blind ? join(worker.root, ".git") : repository.gitDir) ||
     (baseline !== undefined && worker.head !== baseline)
   ) {
     throw new Error(`The worktree no longer matches this run: ${worktree}`);
+  }
+  if (blind && (
+    lstatSync(worker.gitDir).isSymbolicLink() ||
+    readFileSync(join(worker.gitDir, "codex-delegate-owner"), "utf8") !== worktree
+  )) {
+    throw new Error("The blind worktree has been replaced.");
+  }
+}
+
+function verifyReviewedChanges(repository: Repository, snapshot: WorkerSnapshot): void {
+  const { worktree, baseline } = snapshot;
+  verifyWorktree(repository, worktree, baseline, snapshot.blind);
+  if (runGit(worktree, ["diff", "--name-only", "-z"]).length > 0) {
+    throw new Error("The worker has unstaged edits. Review and stage or restore them in the worker before applying.");
+  }
+}
+
+export function verifyFollowUp(repository: Repository, snapshot: WorkerSnapshot): void {
+  verifyReviewedChanges(repository, snapshot);
+  // Collection after the next turn would otherwise stage unrelated artifacts.
+  if (runGit(snapshot.worktree, ["ls-files", "--others", "--exclude-standard", "-z"]).length) {
+    throw new Error("Review untracked files in the worker before starting a follow-up.");
   }
 }
 
 export function applyWorktreeChanges(repository: Repository, snapshot: WorkerSnapshot, checkOnly: boolean): void {
   const { worktree, baseline } = snapshot;
-  verifyWorktree(repository, worktree, baseline);
-  if (runGit(worktree, ["diff", "--name-only", "-z"]).length > 0) {
-    throw new Error("The worker has unstaged edits. Review and stage or restore them in the worker before applying.");
-  }
+  verifyReviewedChanges(repository, snapshot);
 
   // Transfer only the reviewed index. Files created by validation stay in the worker.
   const changes = runGit(worktree, [...binaryDiff, "--cached", baseline, "--"]);
@@ -198,6 +221,19 @@ export function applyWorktreeChanges(repository: Repository, snapshot: WorkerSna
   runGit(repository.root, ["apply", "--check", "--binary", "--whitespace=nowarn"], changes);
   if (!checkOnly) {
     runGit(repository.root, ["apply", "--binary", "--whitespace=nowarn"], changes);
+  }
+}
+
+// A linked checkout would expose the implementation through shared Git history.
+export function createBlindWorktree(worktree: string): WorkerSnapshot {
+  mkdirSync(worktree, { mode: 0o700 });
+  try {
+    runGit(worktree, ["init", "--quiet", "--template="]);
+    writeFileSync(join(worktree, ".git", "codex-delegate-owner"), worktree);
+    return { ...commitBaseline(worktree), blind: true };
+  } catch (error) {
+    rmSync(worktree, { recursive: true, force: true });
+    throw error;
   }
 }
 
@@ -232,6 +268,10 @@ export function createSeededWorktree(
   }
 
   runGit(worktree, ["add", "--all"]);
+  return commitBaseline(worktree);
+}
+
+function commitBaseline(worktree: string): WorkerSnapshot {
   const hooksPath = mkdtempSync(join(worktree, ".codex-delegate-hooks-"));
 
   try {
@@ -270,7 +310,21 @@ export function runWorktreePath(runId: string): string {
   return join(tmpdir(), `codex-delegate-${runId}`);
 }
 
-export function cleanupWorktree(repository: Repository, worktree: string, runId: string, baseline?: string): void {
+export function cleanupWorktree(
+  repository: Repository,
+  worktree: string,
+  runId?: string,
+  baseline?: string,
+  blind = false,
+): void {
+  if (blind) {
+    if (existsSync(worktree)) {
+      verifyWorktree(repository, worktree, baseline, true);
+      rmSync(worktree, { recursive: true });
+    }
+    return;
+  }
+
   // Temporary directories can disappear while Git still holds a locked registration.
   const path = join(realpathSync(dirname(worktree)), basename(worktree));
   const registration = runGit(repository.root, ["worktree", "list", "--porcelain", "-z"])
@@ -282,6 +336,10 @@ export function cleanupWorktree(repository: Repository, worktree: string, runId:
   if (registration === undefined) {
     if (directory === undefined) {
       return;
+    }
+    // Disposable validation checkouts have no run ID to prove ownership without Git.
+    if (runId === undefined) {
+      throw new Error(`Refusing to remove an unregistered worktree: ${worktree}`);
     }
     if (!directory.isDirectory() || !isAbsolute(worktree) || basename(path) !== basename(runWorktreePath(runId))) {
       throw new Error(`Unexpected worktree path for run ${runId}: ${worktree}`);

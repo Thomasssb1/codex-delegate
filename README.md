@@ -32,13 +32,18 @@ If you installed an older version, move the old `codex-delegate-test` and `codex
 
 ## Automatic testing and review
 
-Ask Codex to implement a function, feature or bug fix in a Git checkout. Codex can select `implement-and-test-code` even when you don't mention tests. After implementing the change, Codex asks Muse's `test-writer` for missing coverage, reviews and runs the tests in Muse's worktree, then applies the accepted changes and verifies them in your checkout.
+The `implement-and-test-code` skill chooses a Muse testing workflow for features and fixes that need coverage, and for tasks that add or change tests on their own.
 
-For code review requests, `review-code` asks Muse's `reviewer` for findings and checks them against the code. Both skills use `codex-delegate` to run Muse in an isolated worktree.
+| Skill | When Codex uses it | What Muse sees |
+| --- | --- | --- |
+| `write-blind-tests` | A clear public contract or reproducible bug | The contract, public interfaces and test setup you supply |
+| `write-informed-tests` | Existing behavior, a refactor or a gap in coverage | The current implementation and existing tests |
 
-Automatic selection needs no changes to Codex settings or repository instructions. Selection can vary between runs. To choose a workflow explicitly, mention `$implement-and-test-code` or `$review-code`. If a newly installed skill is missing from the skill list, start a fresh Codex session.
+For complex changes Codex can follow a blind pass with an informed pass covering remaining risks. Both start Muse in the background using the bundled `agents/test-writer.md` profile. To choose one explicitly, mention `$write-blind-tests` or `$write-informed-tests`.
 
-The worker sees tracked edits by default. For a new file, the skill checks which untracked files would be included before sharing them.
+For code review requests, `review-code` asks Muse's `reviewer` for findings and checks them against the code. All workflows use `codex-delegate` to run Muse in an isolated worktree.
+
+Codex can select the installed skills automatically for matching requests. To activate the testing workflow explicitly, mention `$implement-and-test-code` or the specific testing skill.
 
 ## Use it
 
@@ -48,13 +53,13 @@ From inside a Git repository, list the available agents:
 codex-delegate agents
 ```
 
-Run the test writer:
+Run the informed test writer:
 
 ```sh
-codex-delegate run "Add focused tests for the current changes." test-writer
+codex-delegate run "Add focused tests for the current changes." test-writer --bundled-agent --background
 ```
 
-`run` waits until Muse either finishes or requests input, then prints one event. Both events carry `runId`:
+`--background` returns a run ID immediately. Use `codex-delegate wait RUN_ID` to collect a completed result or an interaction request. Both events carry `runId`:
 
 ```json
 {"type":"interaction_required","runId":"...","sequence":1,"interaction":{}}
@@ -68,9 +73,39 @@ codex-delegate respond RUN_ID --response '{"choiceId":"allow_once"}'
 
 Each `respond` call prints the next interaction event or a `final_result` event. Use `codex-delegate status RUN_ID` to read the current event or `codex-delegate result RUN_ID` to recover the final event without contacting Muse again.
 
+## Blind testing
+
+Give the test writer a self-contained contract and a new test path. Start it before implementation so both can proceed independently.
+
+```sh
+codex-delegate run "Use node:test in double.test.mjs. Import the named export double from ./double.mjs. For integers between -100 and 100 inclusive it returns twice the input." test-writer --blind --background
+```
+
+`--background` returns a run ID immediately. Implement the feature in your checkout, then use `codex-delegate wait RUN_ID` to collect the next interaction or final result. Review the staged tests before executing them.
+
+`--blind` uses the bundled test writer in an empty, independent Git repository. It excludes project agent overrides, source files, untracked inputs and the caller's Git history. It rejects `run --blind --include-untracked`. Keep implementation details out of the task and any follow-ups. Workspace separation does not sandbox the provider process.
+
+## Validate and discuss tests
+
+For either workflow, validate the proposal against the latest implementation before applying. If the example's `double.mjs` is still untracked, include it locally.
+
+```sh
+codex-delegate validate RUN_ID --include-untracked -- node --test double.test.mjs
+```
+
+Validation creates a temporary checkout with current tracked edits and the proposed tests, runs the command there and removes the checkout on success or failure. The caller and retained worker stay unchanged. Test output goes to stderr and a JSON summary goes to stdout. The command's exit code is preserved. For projects with ignored dependencies, include setup in the command, for example `-- sh -c 'npm ci && npm test'`.
+
+Keep useful tests even when they expose a bug. Fix the implementation and validate again. If an assertion is unsupported or redundant, give Muse the reason before applying.
+
+```sh
+codex-delegate follow-up RUN_ID "The contract only covers integers. Please reconsider the assertion about null input."
+```
+
+This resumes the same Muse session and worktree. Muse can revise the test or explain its reasoning. Review the updated proposal and validate it again. Each run allows two follow-ups. Codex makes the final decision using the requirements and the evidence.
+
 ## Review and apply a run
 
-A completed run leaves a locked, detached Git worktree available for inspection. The final event gives you its path and a summary of the changes.
+A completed run leaves its worktree available for inspection. The final event gives you its path and a summary of the changes.
 
 ```json
 {
@@ -88,11 +123,10 @@ A completed run leaves a locked, detached Git worktree available for inspection.
 }
 ```
 
-The baseline captures your checkout at the start of the run, including tracked edits. Muse's changes are staged only in the worker. Use the returned `worktree` and `result.baseline` to review the files and run the project's checks there. Ignored directories such as `node_modules` may need to be installed first.
+The informed baseline includes your tracked edits at the start of the run. The blind baseline is empty. Muse's changes are staged only in the worker. Use the returned `worktree` and `result.baseline` to inspect them.
 
 ```sh
 git -C "$worktree" diff --cached "$baseline"
-(cd "$worktree" && npm test)
 ```
 
 If you revise the worker's files, stage the intended edits there and review them again. Apply uses the worker's current index, skips new untracked files from validation and refuses unstaged changes to tracked files. From the original checkout, check the transfer and apply it when ready.

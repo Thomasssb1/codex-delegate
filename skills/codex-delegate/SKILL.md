@@ -11,7 +11,9 @@ Check `command -v codex-delegate` and `codex-delegate agents`. Use the installed
 
 Use the installed `muse` on the user's PATH. Only pass `--allow-repo-muse-binary` if the user explicitly approves the specific executable configured by the repository.
 
-Use `codex-delegate run "TASK" AGENT` or `codex-delegate run AGENT --task FILE`. Tracked edits are visible in the isolated worktree. If required inputs are new, check `git ls-files --others --exclude-standard` first. Add `--include-untracked` only if every listed file is appropriate to share. Otherwise leave the flag off and supply the required implementation in the task text. Do not stage files for delegation.
+Use `codex-delegate run "TASK" AGENT` or `codex-delegate run AGENT --task FILE`. Respect restrictions on sharing code with external providers. For blind testing use `--blind` with the bundled test writer and supply only the contract. For ordinary runs, tracked edits are visible in the isolated worktree. If required inputs are new, check `git ls-files --others --exclude-standard` first. Use `--include-untracked` only when all inputs are appropriate to share. Check repository snapshot settings too. Do not stage files in the caller for delegation.
+
+With `--background`, save the `runId` from `run_status`. Use `codex-delegate wait RUN_ID` when ready for the next event. A pending interaction can pause the worker.
 
 Each call prints one JSON event. For `interaction_required`, keep the `runId` and answer with `codex-delegate respond RUN_ID --response JSON`. Inspect `interaction.rawArgs` and the offered choices before approving a tool call. Prefer a one-time choice for actions within the user's request. A compound command can require several separate approvals. Ask the user when their input or approval is needed. Repeat until `final_result`. If a reply is lost, check `codex-delegate status RUN_ID`.
 
@@ -22,6 +24,16 @@ If the run failed, inspect `result.error` and `result.stderr`. Never apply a fai
 For a completed run, read `result.response` and `result.changedFiles`. Use the retained worktree for review and validation.
 
 1. Inspect the files there. Run `git -C "$worktree" diff --cached "$baseline"` using the event's `worktree` and `result.baseline`. The worker's edits, including new files, are staged in that worktree. The baseline includes the caller's initial edits.
-2. Run relevant checks with the worktree as the working directory. Ignored dependencies may need setup. Investigate failures. If you revise files, stage only the intended edits in the worker, review again and repeat the checks.
+2. For proposed tests, follow the test review below before accepting changes. For other edits, run relevant checks in the worker. If you revise files, stage only intended edits in the worker, review again and repeat the checks.
 3. Only when the calling workflow accepts the changes, run `codex-delegate apply RUN_ID --check` and then `codex-delegate apply RUN_ID` from the original checkout. On conflict, preserve the worktree and resolve the discrepancy before retrying. Never apply empty or findings-only runs.
 4. After verifying the applied changes in the original checkout or deciding to discard the work, run `codex-delegate cleanup RUN_ID` there. This removes the entire retained worktree. If recovery or review is still needed, keep it and report the run ID and path.
+
+## Test review
+
+Read the proposed tests before running them. Reject unrelated edits. Run `codex-delegate validate RUN_ID -- COMMAND ARGS...` from the caller to test the staged proposal against current code in a disposable checkout. For new inputs, review `git ls-files --others --exclude-standard` and add `--include-untracked` before `--` when appropriate. This copy stays local. Ignored dependencies may need setup in the same command. Distinguish setup errors from assertion failures.
+
+Evaluate passing and failing tests against the agreed behavior. Keep useful tests. For a genuine failure on an implementation task, fix the caller's code and validate again. On tests-only tasks, report the bug and respect the requested scope.
+
+For unsupported expectations, redundant coverage or faulty tests, identify the assertion and explain why using the contract and evidence. Group objections in `codex-delegate follow-up RUN_ID "FEEDBACK"` before applying. In blind mode omit implementation details and raw logs. Muse should revise or remove the disputed tests only if it agrees. Handle interactions as usual, read its reasoning, inspect the updated files and revalidate.
+
+Allow at most two follow-ups per run. If disagreement remains, Codex decides using the requirements and evidence. Explain the decision and any unresolved ambiguity. Never drop a test solely to get a green run. Keep an unresolved proposal available for review if necessary. Apply only accepted changes, verify locally, then clean up.
