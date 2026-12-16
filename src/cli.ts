@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 
 import { Command, CommanderError, InvalidArgumentError } from "commander";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { approvalModes, type ApprovalMode } from "./approval-mode.js";
 import { listAgents, loadAgent } from "./agents/loader.js";
 import { createRunCancellation, RunCancelledError } from "./cancellation.js";
 import { installCodexSkills } from "./codex-skills.js";
-import { ConfigurationError, parseInactivityTimeout, resolveRunConfiguration } from "./config.js";
+import { ConfigurationError, parseInactivityTimeout, resolveRunConfiguration, type RunConfigurationOverrides } from "./config.js";
 import { delegate } from "./delegate.js";
 import { loadAcceptedProviders } from "./providers.js";
 import { MuseProvider } from "./provider/muse.js";
@@ -18,9 +20,15 @@ import { discoverRepository, type Repository } from "./repository.js";
 import { isNestedRun, nestedRunRefusal } from "./nesting.js";
 import { createFailedRunResult, createRunResult } from "./run-result.js";
 import { resolveTask, TaskSourceError } from "./task.js";
-import { createInteractionResponder } from "./interaction.js";
+import { createInteractionResponder, parseInteractionResponse } from "./interaction.js";
+import { RunStore, type FinalRunEvent, type RunEvent } from "./run-store.js";
+import { removeWorktree } from "./worktree.js";
 
-type Provider = string;
+type RunOptions = Omit<RunConfigurationOverrides, "timeoutMs"> & {
+  allowNested?: boolean;
+  task?: string;
+  timeout?: number;
+};
 
 const acceptedProviders = loadAcceptedProviders();
 
@@ -33,7 +41,7 @@ class CliError extends Error {
   }
 }
 
-function parseProvider(value: string): Provider {
+function parseProvider(value: string): string {
   if (!acceptedProviders.includes(value)) {
     throw new InvalidArgumentError(
       `Unsupported provider: ${value}. Supported providers: ${acceptedProviders.join(", ")}.`,
@@ -95,6 +103,50 @@ function exitCodeFor(error: unknown): number {
   return error instanceof RunCancelledError && error.cause === "signal" ? 130 : 4;
 }
 
+function writeEvent(event: RunEvent): void {
+  process.stdout.write(`${JSON.stringify(event)}\n`);
+}
+
+function failedEvent(runId: string, error: unknown, worktree: string, retained = false): FinalRunEvent {
+  return {
+    result: createFailedRunResult(errorMessage(error), error instanceof ProviderRunError ? error.stderr : undefined),
+    runId,
+    status: "failed",
+    type: "final_result",
+    worktree,
+    worktreeRetained: retained,
+  };
+}
+
+async function runWorker(repository: Repository, runId: string): Promise<void> {
+  const store = RunStore.open(repository, runId);
+  const request = store.readRequest();
+  const cancellation = createRunCancellation(request.configuration.inactivityTimeoutMs);
+
+  try {
+    const result = await delegate({
+      onActivity: cancellation.onActivity,
+      prompt: request.prompt,
+      provider: new MuseProvider(request.configuration.muse),
+      requestInteraction: createInteractionResponder(store, cancellation),
+      repository: request.repository,
+      signal: cancellation.signal,
+      snapshotLimits: request.configuration.snapshotLimits,
+      worktree: request.worktree,
+    });
+    const final = store.finish(createRunResult(result), () => removeWorktree(repository, request.worktree));
+    if (final.status === "failed") {
+      process.exitCode = 4;
+    }
+  } catch (error) {
+    // A failed run keeps its worktree so its patch can be recovered later.
+    store.writeFinal(failedEvent(runId, error, request.worktree, existsSync(request.worktree)));
+    process.exitCode = exitCodeFor(error);
+  } finally {
+    cancellation.dispose();
+  }
+}
+
 const program = new Command();
 program.exitOverride();
 
@@ -134,7 +186,7 @@ program
 
 program
   .command("run [task-or-agent] [agent]")
-  .description("Delegate a task to an agent. Standard input accepts JSON interaction replies.")
+  .description("Start a persisted delegation run and print its next JSON Lines event.")
   .option("--provider <provider>", "Override the profile and repository provider.", parseProvider)
   .option("--task <path>", "Read the task from a UTF-8 file.")
   .option("--timeout <duration>", "Abort after this much provider inactivity.", parseTimeout)
@@ -142,23 +194,11 @@ program
   .option("--allow-all", "Required with approval mode fullAccess.")
   .option("--allow-nested", "Allow this run inside a delegated worker (overrides the nesting guard).")
   .option("--model <name>", "Ask the provider for a specific model.")
+  .option("--include-untracked", "Copy non-ignored untracked files into the worker.")
   .allowExcessArguments(false)
-  .action(
-    async (
-      taskOrAgent: string | undefined,
-      positionalAgent: string | undefined,
-      options: {
-        allowAll?: boolean;
-        allowNested?: boolean;
-        approvalMode?: ApprovalMode;
-        model?: string;
-        provider?: Provider;
-        task?: string;
-        timeout?: number;
-    },
-  ) => {
-    let cancellation: ReturnType<typeof createRunCancellation> | undefined;
-    let interactions: ReturnType<typeof createInteractionResponder> | undefined;
+  .action(async (taskOrAgent: string | undefined, positionalAgent: string | undefined, options: RunOptions) => {
+    const runId = randomUUID();
+    let worktree = "";
 
     try {
       if (options.allowNested !== true && isNestedRun()) {
@@ -170,7 +210,6 @@ program
         positional: taskOrAgent,
         taskPath: options.task,
       });
-      interactions = createInteractionResponder(process.stdin, process.stdout);
 
       const repository = discoverRunRepository();
       let profile;
@@ -189,63 +228,119 @@ program
           model: options.model,
           provider: options.provider,
           timeoutMs: options.timeout,
+          includeUntracked: options.includeUntracked,
         });
       } catch (error) {
         throw new CliError(errorMessage(error), error instanceof ConfigurationError ? 2 : 1);
       }
 
-      const worktree = join(tmpdir(), `codex-delegate-${randomUUID()}`);
-      cancellation = createRunCancellation(configuration.inactivityTimeoutMs);
-      const result = await delegate({
-        onActivity: cancellation.onActivity,
+      worktree = join(tmpdir(), `codex-delegate-${runId}`);
+      const store = RunStore.create(runId, {
+        configuration,
         prompt: createPrompt(profile.instructions, task),
-        provider: new MuseProvider(configuration.muse),
-        requestInteraction: async (interaction) => {
-          cancellation?.pause();
-          try {
-            if (interactions === undefined) {
-              throw new Error("Codex interaction support is unavailable.");
-            }
-
-            return await interactions.request(interaction);
-          } finally {
-            cancellation?.resume();
-          }
-        },
         repository,
-        signal: cancellation.signal,
-        snapshotLimits: configuration.snapshotLimits,
         worktree,
       });
-
-      process.stderr.write(`Muse completed with ${result.changedFiles.length} changed file(s).\n`);
-      const runResult = createRunResult(result);
-
-      process.stdout.write(`${JSON.stringify(runResult)}\n`);
+      const executable = process.argv[1];
+      if (executable === undefined) {
+        throw new Error("Could not start the persistent run worker.");
+      }
+      const worker = spawn(process.execPath, [executable, "run-worker", runId], {
+        cwd: repository.root,
+        detached: true,
+        stdio: "ignore",
+      });
+      worker.unref();
+      const event = await store.waitForNextEvent();
+      writeEvent(event);
+      if (event.type === "final_result" && event.status === "failed") {
+        process.exitCode = 4;
+      }
     } catch (error) {
-      const runResult = createFailedRunResult(
-        errorMessage(error),
-        error instanceof ProviderRunError ? error.stderr : undefined,
-      );
-
-      process.stderr.write(`${runResult.error}\n`);
-      process.stdout.write(`${JSON.stringify(runResult)}\n`);
+      const event = failedEvent(runId, error, worktree);
+      process.stderr.write(`${event.result.error}\n`);
+      writeEvent(event);
       process.exitCode = exitCodeFor(error);
-    } finally {
-      cancellation?.dispose();
-      interactions?.close();
     }
-    },
-  );
+  });
+
+program
+  .command("respond <run-id>")
+  .description("Reply to a pending interaction and print the next JSON Lines event.")
+  .requiredOption("--response <json>", "JSON response to the pending Muse interaction.")
+  .action(async (runId: string, options: { response: string }) => {
+    try {
+      const store = RunStore.open(discoverRunRepository(), runId);
+      const event = store.event();
+      if (event.type !== "interaction_required") {
+        throw new CliError(`Run ${runId} is not waiting for a response.`, 2);
+      }
+      store.writeResponse(event.sequence, parseInteractionResponse(options.response, event.interaction));
+      const next = await store.waitForNextEvent(event.sequence);
+      writeEvent(next);
+      if (next.type === "final_result" && next.status === "failed") {
+        process.exitCode = 4;
+      }
+    } catch (error) {
+      throw new CliError(errorMessage(error), error instanceof CliError ? error.exitCode : 2);
+    }
+  });
+
+program
+  .command("status <run-id>")
+  .description("Print the current JSON Lines event for a persisted run.")
+  .action((runId: string) => writeEvent(RunStore.open(discoverRunRepository(), runId).event()));
+
+program
+  .command("result <run-id>")
+  .description("Read a durable final result without contacting Muse.")
+  .action((runId: string) => {
+    const event = RunStore.open(discoverRunRepository(), runId).event();
+    if (event.type !== "final_result") {
+      throw new CliError(`Run ${runId} has not finished.`, 2);
+    }
+    writeEvent(event);
+  });
+
+program
+  .command("cleanup <run-id>")
+  .description("Remove a retained failed worktree after its result has been recovered.")
+  .action((runId: string) => {
+    const repository = discoverRunRepository();
+    const store = RunStore.open(repository, runId);
+    const event = store.event();
+    if (event.type !== "final_result" || event.status !== "failed") {
+      throw new CliError(`Run ${runId} does not have a failed worktree to clean up.`, 2);
+    }
+    if (event.worktreeRetained && existsSync(event.worktree)) {
+      removeWorktree(repository, event.worktree);
+    }
+    const cleaned = { ...event, worktreeRetained: false };
+    store.writeFinal(cleaned);
+    writeEvent(cleaned);
+  });
+
+program
+  .command("run-worker <run-id>", { hidden: true })
+  .description("Run one persisted delegation session.")
+  .action(async (runId: string) => {
+    await runWorker(discoverRunRepository(), runId);
+  });
 
 program.parseAsync().catch((error: unknown) => {
   if (error instanceof CommanderError && error.code === "commander.helpDisplayed") {
     return;
   }
 
-  const runResult = createFailedRunResult(errorMessage(error));
-
-  process.stderr.write(`${runResult.error}\n`);
-  process.stdout.write(`${JSON.stringify(runResult)}\n`);
+  const runCommand = process.argv.slice(2).some((argument) => argument === "run" || argument === "respond");
+  if (runCommand) {
+    const event = failedEvent(randomUUID(), error, "");
+    process.stderr.write(`${event.result.error}\n`);
+    writeEvent(event);
+  } else {
+    const runResult = createFailedRunResult(errorMessage(error));
+    process.stderr.write(`${runResult.error}\n`);
+    process.stdout.write(`${JSON.stringify(runResult)}\n`);
+  }
   process.exitCode = exitCodeFor(error);
 });

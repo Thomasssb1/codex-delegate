@@ -43,6 +43,7 @@ export type RunConfigurationOverrides = {
   model?: string;
   provider?: string;
   timeoutMs?: number;
+  includeUntracked?: boolean;
 };
 
 function invalidConfiguration(message: string): ConfigurationError {
@@ -232,7 +233,7 @@ export function resolveRunConfiguration(
     },
     provider,
     snapshotLimits: {
-      includeUntracked: repository.snapshot?.includeUntracked,
+      includeUntracked: overrides.includeUntracked ?? repository.snapshot?.includeUntracked ?? DEFAULT_SNAPSHOT_LIMITS.includeUntracked,
       maxBytes: repository.snapshot?.maxBytes ?? DEFAULT_SNAPSHOT_LIMITS.maxBytes,
       maxFiles: repository.snapshot?.maxFiles ?? DEFAULT_SNAPSHOT_LIMITS.maxFiles,
     },

@@ -1,11 +1,8 @@
-import { createInterface } from "node:readline";
+import { rejectCancelledRun, type RunCancellation } from "./cancellation.js";
+import type { RunStore } from "./run-store.js";
 import type { InteractionRequest, InteractionResponse } from "./provider/provider.js";
 
-type Output = {
-  write(chunk: string): unknown;
-};
-
-function parseInteractionResponse(value: string, interaction: InteractionRequest): InteractionResponse {
+export function parseInteractionResponse(value: string, interaction: InteractionRequest): InteractionResponse {
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
@@ -40,65 +37,25 @@ function parseInteractionResponse(value: string, interaction: InteractionRequest
   };
 }
 
-export function createInteractionResponder(input: NodeJS.ReadableStream, output: Output) {
-  const reader = createInterface({ crlfDelay: Infinity, input });
-  const lines: string[] = [];
-  let inputClosed = false;
-  let previousRequest = Promise.resolve();
-  let rejectNextLine: ((error: Error) => void) | undefined;
-  let resolveNextLine: ((line: string) => void) | undefined;
+// The CLI exposes one pending interaction per run. Keep concurrent tool
+// requests in order so that a later request cannot hide an unanswered one.
+export function createInteractionResponder(store: RunStore, cancellation: RunCancellation) {
+  let previous = Promise.resolve();
 
-  reader.on("line", (line) => {
-    if (resolveNextLine !== undefined) {
-      const resolve = resolveNextLine;
-      rejectNextLine = undefined;
-      resolveNextLine = undefined;
-      resolve(line);
-      return;
-    }
-
-    lines.push(line);
-  });
-  reader.on("close", () => {
-    inputClosed = true;
-    rejectNextLine?.(new Error("Codex closed stdin while Muse was waiting for input."));
-    rejectNextLine = undefined;
-    resolveNextLine = undefined;
-  });
-
-  const nextLine = () => {
-    const line = lines.shift();
-    if (line !== undefined) {
-      return Promise.resolve(line);
-    }
-    if (inputClosed) {
-      return Promise.reject(new Error("Codex closed stdin while Muse was waiting for input."));
-    }
-
-    return new Promise<string>((resolve, reject) => {
-      resolveNextLine = resolve;
-      rejectNextLine = reject;
-    });
-  };
-
-  return {
-    close() {
-      reader.close();
-    },
-    async request(interaction: InteractionRequest): Promise<InteractionResponse> {
-      const previous = previousRequest;
-      let finishRequest: () => void = () => undefined;
-      previousRequest = new Promise<void>((resolve) => {
-        finishRequest = resolve;
-      });
-      await previous;
-
+  return (interaction: InteractionRequest): Promise<InteractionResponse> => {
+    const response = previous.then(async () => {
+      rejectCancelledRun(cancellation.signal);
+      cancellation.pause();
       try {
-        output.write(`${JSON.stringify({ interaction, status: "interaction_required" })}\n`);
-        return parseInteractionResponse(await nextLine(), interaction);
+        const event = store.setPendingInteraction(interaction);
+        const answer = await store.waitForResponse(event.sequence, cancellation.signal);
+        store.clearPendingInteraction(event.sequence);
+        return answer;
       } finally {
-        finishRequest();
+        cancellation.resume();
       }
-    },
+    });
+    previous = response.then(() => undefined, () => undefined);
+    return response;
   };
 }
