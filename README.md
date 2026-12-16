@@ -76,6 +76,8 @@ Delegated workers run with `CODEX_DELEGATE_ACTIVE=1` in their environment, and `
 
 ## Project agents
 
+Codex Delegate defaults to `muse-ember-1.1`. Set `muse.model` in `.codex-delegate.yml` for a repository-wide default, `model` in an agent profile for that agent, or `--model` to override both for one run.
+
 Add a file such as `.codex-agents/api-tester.md` to give a project its own agent. Project agents override bundled agents with the same name.
 
 ```md
